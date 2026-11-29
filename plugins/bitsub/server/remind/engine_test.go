@@ -19,11 +19,13 @@ type fakeRates struct{ r subs.Rates }
 func (f fakeRates) Current() (subs.Rates, bool) { return f.r, true }
 
 type fakeMail struct {
-	sent []string
-	err  error
+	sent     []string
+	err      error
+	attempts int
 }
 
 func (m *fakeMail) Send(_ context.Context, subject, _ string) error {
+	m.attempts++
 	if m.err != nil {
 		return m.err
 	}
@@ -155,5 +157,77 @@ func TestEngineMailErrorRecordedNotReturned(t *testing.T) {
 	}
 	if len(r.notifications(t)) != 1 {
 		t.Fatal("notification lost with the email")
+	}
+}
+
+// A failed reminder email is retried with backoff until it goes out, and
+// is sent once, not once per tick (spec §2: no reminder lost to a failed
+// channel).
+func TestEngineRetriesFailedEmailWithBackoff(t *testing.T) {
+	r := newRig(t, at("2026-11-29", 10, 0))
+	r.mail.err = errors.New("gog: insufficient scopes")
+	r.svc.Add(ctx, "test", service.AddInput{Name: "Grok", Amount: "30", Currency: "AUD", Cycle: subs.Month, TrialEnd: "2026-11-30"})
+	tick := func() {
+		t.Helper()
+		if err := r.eng.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick()
+	if r.mail.attempts != 1 || len(r.mail.sent) != 0 {
+		t.Fatalf("first tick: attempts %d sent %v", r.mail.attempts, r.mail.sent)
+	}
+	r.now = r.now.Add(30 * time.Second)
+	tick()
+	if r.mail.attempts != 1 {
+		t.Fatalf("retried inside the backoff: %d attempts", r.mail.attempts)
+	}
+	r.mail.err = nil
+	r.now = r.now.Add(time.Minute)
+	tick()
+	if len(r.mail.sent) != 1 || r.mail.sent[0] != "Grok trial ends tomorrow" || r.eng.LastEmailError() != "" {
+		t.Fatalf("after recovery: sent %v, error %q", r.mail.sent, r.eng.LastEmailError())
+	}
+	r.now = r.now.Add(time.Hour)
+	tick()
+	if len(r.mail.sent) != 1 {
+		t.Fatalf("sent twice: %v", r.mail.sent)
+	}
+}
+
+func TestEngineSendsQueuedEmailAfterRestart(t *testing.T) {
+	r := newRig(t, at("2026-11-29", 10, 0))
+	r.mail.err = errors.New("gog: offline")
+	r.svc.Add(ctx, "test", service.AddInput{Name: "Grok", Amount: "30", Currency: "AUD", Cycle: subs.Month, TrialEnd: "2026-11-30"})
+	if err := r.eng.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.mail.err = nil
+	clock := func() time.Time { return r.now }
+	restarted := NewEngine(r.svc, r.st, fakeRates{}, r.mail, clock, time.UTC, 9)
+	if err := restarted.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.mail.sent) != 1 {
+		t.Fatalf("queued email lost across a restart: %v", r.mail.sent)
+	}
+}
+
+// An email that still hasn't gone out after a day is dropped: by then the
+// next step brings its own.
+func TestEngineDropsStaleQueuedEmail(t *testing.T) {
+	r := newRig(t, at("2026-11-29", 10, 0))
+	r.mail.err = errors.New("gog: offline")
+	r.svc.Add(ctx, "test", service.AddInput{Name: "Grok", Amount: "30", Currency: "AUD", Cycle: subs.Month, TrialEnd: "2026-11-30"})
+	if err := r.eng.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.mail.err = nil
+	r.now = r.now.Add(25 * time.Hour)
+	if err := r.eng.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.mail.sent) != 0 {
+		t.Fatalf("sent a day-old reminder: %v", r.mail.sent)
 	}
 }
