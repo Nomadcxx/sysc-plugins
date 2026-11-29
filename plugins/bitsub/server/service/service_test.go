@@ -379,3 +379,52 @@ func TestReAddAfterCancellation(t *testing.T) {
 		t.Fatalf("a duplicate of the active entry was accepted: %v", err)
 	}
 }
+
+// Changing when a trial ends, or how often a plan renews, without naming a
+// new anchor keeps the renewal dates consistent with the change.
+func TestUpdateReanchorsTrialAndCycle(t *testing.T) {
+	h := newHarness(t, "2026-11-29")
+	grok := mustAdd(t, h.svc, AddInput{Name: "Grok", Amount: "30", Currency: "USD", Cycle: subs.Month, TrialEnd: "2026-12-07"})
+	end := "2026-12-14"
+	got, err := h.svc.Update(ctx, "test", grok.ID, UpdateInput{TrialEnd: &end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Anchor.String() != "2026-12-14" {
+		t.Fatalf("trial extended to 14 Dec, anchor %s", got.Anchor)
+	}
+
+	stan := mustAdd(t, h.svc, AddInput{Name: "Stan", Amount: "17", Currency: "AUD", Cycle: subs.Month, AnchorDate: "2026-11-15"})
+	year := subs.Year
+	got, err = h.svc.Update(ctx, "test", stan.ID, UpdateInput{Cycle: &year})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Anchor.String() != "2026-12-15" {
+		t.Fatalf("switched to yearly, anchor %s; want the next charge, 2026-12-15", got.Anchor)
+	}
+
+	spotify := mustAdd(t, h.svc, AddInput{Name: "Spotify", Amount: "13.99", Currency: "AUD", Cycle: subs.Month, TrialEnd: "2026-12-03"})
+	end, anchor := "2026-12-10", "2026-12-20"
+	got, err = h.svc.Update(ctx, "test", spotify.ID, UpdateInput{TrialEnd: &end, AnchorDate: &anchor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Anchor.String() != "2026-12-20" {
+		t.Fatalf("explicit anchor overridden: %s", got.Anchor)
+	}
+
+	h.clock.set("2027-01-01")
+	if _, err := h.svc.Rollover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := h.svc.Snapshot(ctx, 0)
+	for _, it := range snap.Items {
+		if it.ID == grok.ID && it.Target.String() != "2027-01-14" {
+			t.Fatalf("Grok renews %s after the extended trial; want 2027-01-14", it.Target)
+		}
+	}
+	if got := charges(t, h.st, grok.ID); len(got) != 1 || got[0].Date.String() != "2026-12-14" {
+		t.Fatalf("Grok charges %+v", got)
+	}
+}

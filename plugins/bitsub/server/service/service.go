@@ -282,6 +282,17 @@ func (s *Service) Update(ctx context.Context, actor, id string, in UpdateInput) 
 			}
 			sub.TrialEnd = &d
 		}
+		// Without a new anchor, renewals follow the change: the first charge
+		// is on a new trial end, as Add assumes, and a new cycle or interval
+		// starts from the next charge the old plan would have made.
+		if in.AnchorDate == nil {
+			switch {
+			case in.TrialEnd != nil:
+				sub.Anchor = *sub.TrialEnd
+			case in.Cycle != nil || in.Interval != nil:
+				sub.Anchor = subs.ItemOf(before, rates, today).Target
+			}
+		}
 		if in.Intent != nil {
 			if err := validIntent(*in.Intent); err != nil {
 				return err
