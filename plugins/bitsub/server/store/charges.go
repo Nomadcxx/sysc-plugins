@@ -67,3 +67,10 @@ func (t *Tx) HasCharge(subID string, d subs.Date) (bool, error) {
 	err := t.tx.QueryRow(`SELECT count(*) FROM charges WHERE subscription_id=? AND date=?`, subID, d.String()).Scan(&n)
 	return n > 0, err
 }
+
+// DeleteCharge removes one charge; RecordCharge uses it to replace an
+// assumed charge with the real one.
+func (t *Tx) DeleteCharge(id string) error {
+	_, err := t.tx.Exec(`DELETE FROM charges WHERE id=?`, id)
+	return err
+}

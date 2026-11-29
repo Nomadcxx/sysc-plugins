@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -426,5 +427,59 @@ func TestUpdateReanchorsTrialAndCycle(t *testing.T) {
 	}
 	if got := charges(t, h.st, grok.ID); len(got) != 1 || got[0].Date.String() != "2026-12-14" {
 		t.Fatalf("Grok charges %+v", got)
+	}
+}
+
+// Recording the real charge for a renewal replaces the assumed one, so the
+// graph counts it once, whether the owner reports it after the renewal
+// passed or the card was charged a few days early (spec §5).
+func TestRecordChargeReplacesAssumedRenewal(t *testing.T) {
+	h := newHarness(t, "2026-11-29")
+	stan := mustAdd(t, h.svc, AddInput{Name: "Stan", Amount: "17", Currency: "AUD", Cycle: subs.Month, AnchorDate: "2026-11-05"})
+	if _, err := h.svc.Rollover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := charges(t, h.st, stan.ID); len(got) != 1 || got[0].Kind != subs.Assumed {
+		t.Fatalf("before recording: %+v", got)
+	}
+	if _, err := h.svc.RecordCharge(ctx, "test", stan.ID, "2026-11-07", "17.50", ""); err != nil {
+		t.Fatal(err)
+	}
+	got := charges(t, h.st, stan.ID)
+	if len(got) != 1 || got[0].Kind != subs.Recorded || got[0].Date.String() != "2026-11-07" || got[0].Amount.Minor != 1750 {
+		t.Fatalf("after recording the bank's posting date: %+v", got)
+	}
+
+	netflix := mustAdd(t, h.svc, AddInput{Name: "Netflix", Amount: "18.99", Currency: "AUD", Cycle: subs.Month, AnchorDate: "2026-12-14"})
+	h.clock.set("2026-12-12")
+	if _, err := h.svc.RecordCharge(ctx, "test", netflix.ID, "2026-12-12", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.set("2026-12-20")
+	if _, err := h.svc.Rollover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := charges(t, h.st, netflix.ID); len(got) != 1 || got[0].Kind != subs.Recorded {
+		t.Fatalf("an early charge was assumed again on the renewal: %+v", got)
+	}
+}
+
+// On a weekly plan a recorded charge matches only its own week.
+func TestRecordChargeWeeklyKeepsNextWeek(t *testing.T) {
+	h := newHarness(t, "2026-11-20")
+	s := mustAdd(t, h.svc, AddInput{Name: "Paper", Amount: "5", Currency: "AUD", Cycle: subs.Week, AnchorDate: "2026-11-02"})
+	if _, err := h.svc.Rollover(ctx); err != nil { // assumes 2, 9 and 16 Nov
+		t.Fatal(err)
+	}
+	if _, err := h.svc.RecordCharge(ctx, "test", s.ID, "2026-11-10", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	var dates []string
+	for _, c := range charges(t, h.st, s.ID) {
+		dates = append(dates, c.Date.String()+":"+string(c.Kind))
+	}
+	want := "[2026-11-02:assumed 2026-11-10:recorded 2026-11-16:assumed]"
+	if fmt.Sprint(dates) != want {
+		t.Fatalf("charges %v, want %s", dates, want)
 	}
 }

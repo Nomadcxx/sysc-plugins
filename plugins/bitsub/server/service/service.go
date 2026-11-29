@@ -439,13 +439,37 @@ func (s *Service) RecordCharge(ctx context.Context, actor, id, date, amount, cur
 				return err
 			}
 		}
+		// The real charge replaces the assumed one for the same renewal, so
+		// the payment is counted once.
+		history, err := tx.ChargesFor(sub.ID)
+		if err != nil {
+			return err
+		}
+		var replaced *subs.Charge
+		for i, h := range history {
+			if h.Kind != subs.Assumed || !sameRenewal(sub, h.Date, d) {
+				continue
+			}
+			if replaced == nil || abs(subs.DaysBetween(h.Date, d)) < abs(subs.DaysBetween(replaced.Date, d)) {
+				replaced = &history[i]
+			}
+		}
 		c = chargeAt(sub.ID, d, price, rates, known, subs.Recorded)
+		if replaced != nil {
+			if err := tx.DeleteCharge(replaced.ID); err != nil {
+				return err
+			}
+		}
 		if err := tx.InsertCharge(c); errors.Is(err, store.ErrExists) {
 			return invalid("date", "a charge is already recorded on %s", d)
 		} else if err != nil {
 			return err
 		}
-		return tx.Audit(actor, "record_charge", sub.ID, nil, c)
+		var before any
+		if replaced != nil {
+			before = *replaced
+		}
+		return tx.Audit(actor, "record_charge", sub.ID, before, c)
 	})
 	return c, err
 }
@@ -664,4 +688,11 @@ func (s *Service) Restore(ctx context.Context, actor, id string) error {
 		}
 		return tx.Audit(actor, "restore", sub.ID, before, sub)
 	})
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
