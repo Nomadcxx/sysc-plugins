@@ -292,7 +292,9 @@ Corrections found while building and deploying it; the code follows these.
   Setting the intent a subscription already has changes nothing, so repeating "cancel" keeps a probably-charged
   nag going.
 - §7: a critical step's email is queued and retried with backoff until sent; one still unsent after a day is
-  dropped. Plugin toasts cannot yet stay up until dismissed: the protocol has no field for it.
+  dropped. Critical reminders stay on screen until dismissed: the plugin asks for the server default, and
+  sysc-notify keeps critical toasts until they are dismissed. A plugin cannot make a non-critical toast
+  persistent; bitsub doesn't need to.
 - §11B: hosts below minor 30 refuse a view with `spans` rather than ignoring the field, because the plugin
   decoder is strict. Spans carry no per-run `bold`; it would change the measured width.
 - §13: desktop plugins are installed as `~/.config/sysc-shell/plugins/<id>` symlinks into
