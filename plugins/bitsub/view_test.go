@@ -323,3 +323,31 @@ func TestNoRatesNeverShowsZeroDollars(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderUsesSpansFromMinor30(t *testing.T) {
+	s := state()
+	s.HostMinor = 30
+	header := Panel(s).Children[0]
+	if len(header.Children) != 3 {
+		t.Fatalf("header rows %d", len(header.Children))
+	}
+	art := ArtRows()
+	for i, row := range header.Children {
+		if row.Text != "" || len(row.Spans) != len(art[i]) || row.Size != "mono" || !row.CenterX || !row.Bold {
+			t.Fatalf("row %d = %+v", i, row)
+		}
+		for j, span := range row.Spans {
+			if span.Text != art[i][j].Text || span.Tone != art[i][j].Tone {
+				t.Errorf("row %d span %d = %+v, want %+v", i, j, span, art[i][j])
+			}
+		}
+	}
+	checkView(t, "panel with spans", Panel(s), v1.ViewPanel, PanelWidth, PanelHeight)
+
+	s.HostMinor = 29
+	for _, row := range Panel(s).Children[0].Children {
+		if row.Text == "" || row.Spans != nil {
+			t.Fatalf("a minor-29 host got spans: %+v", row)
+		}
+	}
+}

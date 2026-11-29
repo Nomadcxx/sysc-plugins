@@ -120,6 +120,7 @@ type harness struct {
 	host          io.WriteCloser
 	lines         chan []byte
 	notifications chan v1.NotifyParams
+	panelOpens    chan v1.PanelParams
 	stateSets     chan v1.StateSetParams
 	done          chan error
 	closed        chan struct{}
@@ -146,7 +147,7 @@ func start(t *testing.T, opts hostOptions) *harness {
 	}
 	input, host := io.Pipe()
 	plugin, output := io.Pipe()
-	h := &harness{t: t, host: host, lines: make(chan []byte, 256), notifications: make(chan v1.NotifyParams, 16),
+	h := &harness{t: t, host: host, lines: make(chan []byte, 256), notifications: make(chan v1.NotifyParams, 16), panelOpens: make(chan v1.PanelParams, 4),
 		stateSets: make(chan v1.StateSetParams, 64), done: make(chan error, 1), closed: make(chan struct{}), state: opts.state}
 	env := environment{now: func() time.Time { return testNow }, pollEvery: time.Hour, retryEvery: time.Hour, firstPoll: 10 * time.Millisecond}
 	go func() {
@@ -182,6 +183,11 @@ func start(t *testing.T, opts hostOptions) *harness {
 					var p v1.NotifyParams
 					if json.Unmarshal(call.Params, &p) == nil {
 						h.notifications <- p
+					}
+				case v1.CallPanelOpen:
+					var p v1.PanelParams
+					if json.Unmarshal(call.Params, &p) == nil {
+						h.panelOpens <- p
 					}
 				}
 				data, _ := json.Marshal(reply)
@@ -537,5 +543,56 @@ func TestStaleRevisionClickDropped(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if calls := f.callsWith("/intent"); len(calls) != 0 {
 		t.Fatalf("stale click reached the server: %v", calls)
+	}
+}
+
+func TestActionsAttachedFromMinor29(t *testing.T) {
+	f := newFakeServer(t)
+	n := note(1, time.Minute)
+	n.Actions = []subs.Action{{Key: "keep:netflix", Label: "Keep"}, {Key: "cancel:netflix", Label: "Cancel"}}
+	f.set(func(f *fakeServer) { f.notes = []subs.Notification{n} })
+	h := start(t, hostOptions{minor: 30, config: clientConfig(t, f.srv.URL), state: map[string]json.RawMessage{"last_seq": json.RawMessage("0")}})
+	select {
+	case got := <-h.notifications:
+		want := []v1.NotifyAction{{Key: "keep:netflix", Label: "Keep"}, {Key: "cancel:netflix", Label: "Cancel"}, {Key: "default", Label: ""}}
+		if fmt.Sprint(got.Actions) != fmt.Sprint(want) {
+			t.Fatalf("actions = %+v, want %+v", got.Actions, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no notification")
+	}
+}
+
+func TestNotifyActionRoutes(t *testing.T) {
+	f := newFakeServer(t)
+	f.set(func(f *fakeServer) { f.items = []subs.Item{netflix(subs.Undecided)} })
+	h := start(t, hostOptions{minor: 30, config: clientConfig(t, f.srv.URL)})
+	id := h.openPanel()
+	h.snapshotFor(id, "Netflix")
+	waitCall := func(fragment string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for len(f.callsWith(fragment)) == 0 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if len(f.callsWith(fragment)) != 1 {
+			t.Fatalf("calls with %q: %v", fragment, f.callsWith(""))
+		}
+	}
+	h.send(v1.NotifyActionEvent{Type: v1.TypeNotifyAction, ID: 7, Key: "cancel:netflix"})
+	waitCall(`/netflix/intent {"intent":"cancel"}`)
+	h.send(v1.NotifyActionEvent{Type: v1.TypeNotifyAction, ID: 7, Key: "keep:netflix"})
+	waitCall(`/netflix/intent {"intent":"keep"}`)
+	h.send(v1.NotifyActionEvent{Type: v1.TypeNotifyAction, ID: 7, Key: "done:netflix"})
+	waitCall(`/netflix/confirm-cancelled`)
+	h.send(v1.NotifyActionEvent{Type: v1.TypeNotifyAction, ID: 7, Key: "bogus:netflix"})
+	h.send(v1.NotifyActionEvent{Type: v1.TypeNotifyAction, ID: 7, Key: "default"})
+	select {
+	case p := <-h.panelOpens:
+		if p.Entry != "panel" {
+			t.Fatalf("panel.open %+v", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("default click opened no panel")
 	}
 }

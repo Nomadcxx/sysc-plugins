@@ -41,6 +41,8 @@ Write `~/.config/bitsub/bitsubd.json` with mode `0600` (bitsubd refuses a file g
   but the LAN would carry bearer tokens in plain text. `0.0.0.0` is refused.
 - An empty `gog_account` turns calendar and mail off; the panel footer then says "Google not configured".
 - An empty `email_to` mails the gog account itself.
+- systemd's user `PATH` usually lacks `~/go/bin`, so set `"gog_bin"` to gog's absolute path (for example
+  `"/home/you/go/bin/gog"`), or the calendar and mail channels report `executable file not found`.
 - Data lives in `~/.local/share/bitsub/` (`bitsub.db` plus 14 daily backups in `backups/`).
 
 ### 2. Tokens

@@ -36,7 +36,7 @@ const (
 	defaultClientConfig = "~/.config/bitsub/client.json"
 	// actionsMinor is the first protocol minor that routes notification
 	// button clicks back to the plugin.
-	actionsMinor          = 29
+	actionsMinor          = v1.NotifyActionMinor
 	criticalTimeoutMS     = 0
 	normalTimeoutMS       = 10000
 	defaultPollEvery      = 30 * time.Second
@@ -190,6 +190,8 @@ func runPluginWith(in io.Reader, out io.Writer, env environment, initial setting
 					s.views[m.ViewID] = v
 					s.snapshot(m.ViewID)
 				}
+			case *v1.NotifyActionEvent:
+				s.notifyAction(ctx, m)
 			case *v1.InputEvent:
 				// A click painted on a superseded tree must not act.
 				if v, ok := s.views[m.ViewID]; ok && m.Revision == v.rev {
@@ -343,6 +345,8 @@ func (s *session) notify(ctx context.Context, n subs.Notification) {
 		for _, a := range n.Actions {
 			p.Actions = append(p.Actions, v1.NotifyAction{Key: a.Key, Label: a.Label})
 		}
+		// The body click: the host sends "default" only when it is offered.
+		p.Actions = append(p.Actions, v1.NotifyAction{Key: "default"})
 	}
 	_, _ = s.call(ctx, v1.CallNotify, p)
 }
@@ -453,6 +457,27 @@ func (s *session) item(id string) *subs.Item {
 		}
 	}
 	return nil
+}
+
+// notifyAction applies a click on one of bitsub's notifications. It names
+// no view revision: the notification is its own surface, so the stale-tree
+// guard does not apply. A button sets the intent outright rather than
+// toggling it, and the body opens the panel.
+func (s *session) notifyAction(ctx context.Context, m *v1.NotifyActionEvent) {
+	if m.Key == "default" {
+		_, _ = s.call(ctx, v1.CallPanelOpen, v1.PanelParams{Entry: "panel"})
+		return
+	}
+	verb, id, ok := subs.ParseActionKey(m.Key)
+	if !ok || s.api == nil {
+		return
+	}
+	switch verb {
+	case "keep", "cancel":
+		s.enqueue(job{kind: jobIntent, id: id, intent: subs.Intent(verb)})
+	case "done":
+		s.enqueue(job{kind: jobConfirm, id: id})
+	}
 }
 
 // handle applies a click. Keep and Cancel toggle the intent, a second

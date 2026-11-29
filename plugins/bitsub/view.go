@@ -166,11 +166,7 @@ func Tooltip(s *State) *v1.Node {
 // stat cards and a footer, with an offline card above the list when the
 // server is unreachable.
 func Panel(s *State) *v1.Node {
-	header := &v1.Node{Kind: v1.KindColumn}
-	for _, row := range PlainRows() {
-		header.Children = append(header.Children, &v1.Node{Kind: v1.KindText, Text: row, Size: "mono", Tone: v1.ToneAccent, Bold: true, CenterX: true})
-	}
-	children := []*v1.Node{header}
+	children := []*v1.Node{header(s.HostMinor)}
 	listH := listHeight
 	if line := offlineLine(s); line != "" {
 		children = append(children, &v1.Node{Kind: v1.KindColumn, Fill: "card", Shape: "card", Padding: cardPad, Height: offlineH,
@@ -179,6 +175,26 @@ func Panel(s *State) *v1.Node {
 	}
 	children = append(children, list(s, listH), stats(s), footer(s))
 	return &v1.Node{Kind: v1.KindColumn, Padding: panelInset, Gap: panelGap, Children: children}
+}
+
+// header is the art in two tones where the host takes text spans, and in the
+// accent alone where it would refuse them.
+func header(hostMinor int) *v1.Node {
+	h := &v1.Node{Kind: v1.KindColumn}
+	if hostMinor < v1.TextSpansMinor {
+		for _, row := range PlainRows() {
+			h.Children = append(h.Children, &v1.Node{Kind: v1.KindText, Text: row, Size: "mono", Tone: v1.ToneAccent, Bold: true, CenterX: true})
+		}
+		return h
+	}
+	for _, row := range ArtRows() {
+		spans := make([]v1.TextSpan, 0, len(row))
+		for _, sp := range row {
+			spans = append(spans, v1.TextSpan{Text: sp.Text, Tone: sp.Tone})
+		}
+		h.Children = append(h.Children, &v1.Node{Kind: v1.KindText, Spans: spans, Size: "mono", Bold: true, CenterX: true})
+	}
+	return h
 }
 
 func offlineLine(s *State) string {
