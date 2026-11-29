@@ -249,14 +249,18 @@ func TestDateLineCopy(t *testing.T) {
 		want string
 		tone v1.Tone
 	}{
-		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-12-02", subs.TargetTrialEnd, subs.Undecided), "Trial ends Wed 2 Dec · in 3 days", v1.ToneAccent},
+		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-12-02", subs.TargetTrialEnd, subs.Undecided), "Trial ends Wed 2 Dec · in 3 days", v1.ToneWarning},
 		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-11-30", subs.TargetTrialEnd, subs.Undecided), "Trial ends Mon 30 Nov · tomorrow", v1.ToneError},
 		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-11-29", subs.TargetTrialEnd, subs.Undecided), "Trial ends Sun 29 Nov · today", v1.ToneError},
 		{item("a", "A", 1, "AUD", 1, subs.Month, "2026-12-14", subs.TargetRenewal, subs.Keep), "Renews Mon 14 Dec", v1.ToneNormal},
 		{item("a", "A", 1, "AUD", 1, subs.Month, "2026-12-01", subs.TargetRenewal, subs.Keep), "Renews Tue 1 Dec", v1.ToneNormal},
 		{item("a", "A", 1, "AUD", 1, subs.Month, "2026-12-14", subs.TargetRenewal, subs.Undecided), "Renews Mon 14 Dec", v1.ToneNormal},
-		{item("a", "A", 1, "AUD", 1, subs.Month, "2026-12-04", subs.TargetRenewal, subs.Undecided), "Renews Fri 4 Dec", v1.ToneAccent},
+		{item("a", "A", 1, "AUD", 1, subs.Month, "2026-12-04", subs.TargetRenewal, subs.Undecided), "Renews Fri 4 Dec", v1.ToneWarning},
 		{item("a", "A", 1, "AUD", 1, subs.Month, "2026-12-10", subs.TargetRenewal, subs.Cancel), "Renews Thu 10 Dec · cancel before then", v1.ToneNormal},
+		// A trial is urgent whatever the intent, unless the owner keeps it (spec §10, cadence §7).
+		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-11-30", subs.TargetTrialEnd, subs.Cancel), "Trial ends Mon 30 Nov · tomorrow · cancel before then", v1.ToneError},
+		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-12-02", subs.TargetTrialEnd, subs.Cancel), "Trial ends Wed 2 Dec · in 3 days · cancel before then", v1.ToneWarning},
+		{item("a", "A", 1, "AUD", 1, subs.Year, "2026-11-30", subs.TargetTrialEnd, subs.Keep), "Trial ends Mon 30 Nov · tomorrow", v1.ToneNormal},
 	}
 	for _, c := range cases {
 		got, tone := dateLine(c.it, today)

@@ -297,14 +297,17 @@ func dateLine(it subs.Item, today subs.Date) (string, v1.Tone) {
 			line += " · cancel before then"
 		}
 	}
-	if it.Intent != subs.Undecided {
+	// Undecided items and trials the owner isn't keeping grow urgent as the
+	// date nears; anything else is settled and stays in the normal tone.
+	trial := it.TargetKind == subs.TargetTrialEnd && it.Intent != subs.Keep
+	if it.Intent != subs.Undecided && !trial {
 		return line, v1.ToneNormal
 	}
 	switch {
 	case days <= urgentDays:
 		return line, v1.ToneError
 	case days <= pendingDays:
-		return line, v1.ToneAccent
+		return line, v1.ToneWarning
 	}
 	return line, v1.ToneNormal
 }
