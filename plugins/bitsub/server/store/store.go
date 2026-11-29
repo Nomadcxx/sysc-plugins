@@ -56,6 +56,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
+	if err := st.refreshNormNames(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("normalise names in %s: %w", path, err)
+	}
 	return st, nil
 }
 
@@ -74,10 +78,40 @@ func (s *Store) Tx(ctx context.Context, fn func(*Tx) error) error {
 	return tx.Commit()
 }
 
-// NormName lower-cases name, collapses whitespace and trims it; names that
-// normalise equal are near-duplicates.
+// NormName lower-cases name and drops its whitespace; names that normalise
+// equal are near-duplicates ("Super Grok" and "SuperGrok").
 func NormName(name string) string {
-	return strings.Join(strings.Fields(strings.ToLower(name)), " ")
+	return strings.Join(strings.Fields(strings.ToLower(name)), "")
+}
+
+// refreshNormNames rewrites norm_name for rows stored under an older
+// NormName, so the duplicate check sees them.
+func (s *Store) refreshNormNames() error {
+	rows, err := s.db.Query(`SELECT id, name, norm_name FROM subscriptions`)
+	if err != nil {
+		return err
+	}
+	stale := map[string]string{}
+	for rows.Next() {
+		var id, name, norm string
+		if err := rows.Scan(&id, &name, &norm); err != nil {
+			rows.Close()
+			return err
+		}
+		if n := NormName(name); n != norm {
+			stale[id] = n
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, norm := range stale {
+		if _, err := s.db.Exec(`UPDATE subscriptions SET norm_name=? WHERE id=?`, norm, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func formatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }

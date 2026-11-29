@@ -156,7 +156,7 @@ func TestSoftDeletedHiddenFromFindByNormName(t *testing.T) {
 		}
 		return err
 	})
-	if NormName("  Netflix \t Premium ") != "netflix premium" {
+	if NormName("  Netflix \t Premium ") != "netflixpremium" {
 		t.Error(NormName("  Netflix \t Premium "))
 	}
 }
@@ -366,6 +366,31 @@ func TestPendingEmails(t *testing.T) {
 		pending, err := tx.PendingEmails()
 		if len(pending) != 0 {
 			t.Fatalf("still pending after clear: %+v", pending)
+		}
+		return err
+	})
+}
+
+// Rows written under an older NormName are re-normalised on open, so the
+// duplicate check sees them.
+func TestOpenRefreshesNormNames(t *testing.T) {
+	st, path := openTemp(t)
+	s := subs.Subscription{ID: "a", Name: "Super Grok", Price: subs.Money{Minor: 3000, Currency: "USD"}, Cycle: subs.Month,
+		Interval: 1, Anchor: subs.MustDate("2026-12-07"), Intent: subs.Undecided, Status: subs.Active}
+	tx(t, st, func(tx *Tx) error { return tx.InsertSubscription(s) })
+	if _, err := st.db.Exec(`UPDATE subscriptions SET norm_name='super grok'`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tx(t, st, func(tx *Tx) error {
+		got, err := tx.FindByNormName(NormName("SuperGrok"))
+		if len(got) != 1 {
+			t.Fatalf("FindByNormName after reopen = %+v", got)
 		}
 		return err
 	})

@@ -349,3 +349,33 @@ func TestActiveReturnsLiveSubscriptions(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 }
+
+// Spaces don't make a different subscription: "Super Grok" is "SuperGrok".
+func TestAddRefusesDuplicateIgnoringSpaces(t *testing.T) {
+	svc := newTestService(t, "2026-11-29")
+	mustAdd(t, svc, AddInput{Name: "SuperGrok", Amount: "30", Currency: "USD", Cycle: subs.Month, TrialEnd: "2026-12-07"})
+	_, err := svc.Add(ctx, "test", AddInput{Name: "Super  Grok", Amount: "30", Currency: "USD", Cycle: subs.Month, TrialEnd: "2026-12-07"})
+	if !errors.As(err, new(*DuplicateError)) {
+		t.Fatalf("Super Grok accepted beside SuperGrok: %v", err)
+	}
+}
+
+// A subscription the owner cancelled doesn't block signing up again: the
+// new one is tracked and the old one keeps its history.
+func TestReAddAfterCancellation(t *testing.T) {
+	h := newHarness(t, "2026-11-29")
+	old := mustAdd(t, h.svc, netflix())
+	if _, err := h.svc.ConfirmCancelled(ctx, "test", old.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	again, err := h.svc.Add(ctx, "test", netflix())
+	if err != nil {
+		t.Fatalf("re-subscribing refused: %v", err)
+	}
+	if again.ID == old.ID || again.Status != subs.Active {
+		t.Fatalf("re-added %+v", again)
+	}
+	if _, err := h.svc.Add(ctx, "test", netflix()); !errors.As(err, new(*DuplicateError)) {
+		t.Fatalf("a duplicate of the active entry was accepted: %v", err)
+	}
+}

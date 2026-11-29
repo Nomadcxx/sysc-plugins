@@ -195,7 +195,8 @@ func checkDuplicate(tx *store.Tx, name, selfID string, allow bool) error {
 		return err
 	}
 	for _, f := range found {
-		if f.ID != selfID {
+		// A cancelled entry keeps its history but doesn't block signing up again.
+		if f.ID != selfID && f.Status == subs.Active {
 			return &DuplicateError{Existing: f}
 		}
 	}
@@ -345,6 +346,12 @@ func (s *Service) SetIntent(ctx context.Context, actor, id string, intent subs.I
 		}
 		if sub.Status != subs.Active {
 			return invalid("id", "subscription is already cancelled")
+		}
+		// Repeating the intent changes nothing: saying "cancel" again is not
+		// a confirmation, so a probably-charged nag must keep going.
+		if sub.Intent == intent {
+			after = sub
+			return nil
 		}
 		before := sub
 		sub.Intent, sub.UpdatedAt = intent, s.now().UTC()
