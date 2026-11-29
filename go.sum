@@ -6,6 +6,10 @@ github.com/Nomadcxx/sysc-shell v0.2.5 h1:yD59t2Ov4jhpECzFqzSgNQwsRlu/iMiPRopO/bJ
 github.com/Nomadcxx/sysc-shell v0.2.5/go.mod h1:MwxO0mlTqYuDegeBZAzm+LyIrVYacFQ1uJpk3RLpHWM=
 github.com/Nomadcxx/sysc-shell v0.3.1-0.20261119024003-bc9dc40f6d79 h1:pDHKgTqBgoLr+Q8IH4/36n6ZF04YQaW9igBfuAGybRs=
 github.com/Nomadcxx/sysc-shell v0.3.1-0.20261119024003-bc9dc40f6d79/go.mod h1:iNIDjgnlOeZ7G9TGo3STAmoyvYDItb/D7d4la4yQFpA=
+github.com/Nomadcxx/sysc-shell v0.3.1-0.20261129144837-a6078dd5e487 h1:E0/MtSrbUcgdOdWEEz4FUMuHCl9g77nCOnyHMkuxrS0=
+github.com/Nomadcxx/sysc-shell v0.3.1-0.20261129144837-a6078dd5e487/go.mod h1:lI1ojSlECa7fqzxXOI8M+A22Cyc7xkXU10ezrChe3cU=
+github.com/Nomadcxx/sysc-shell v0.3.1-0.20261129152414-c47a613003a0 h1:f8vTalDoXnzwLwck4pxn34FqBEOIe9VQQ0b11TVT/1U=
+github.com/Nomadcxx/sysc-shell v0.3.1-0.20261129152414-c47a613003a0/go.mod h1:lI1ojSlECa7fqzxXOI8M+A22Cyc7xkXU10ezrChe3cU=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/go-text/typesetting v0.3.5 h1:XZPUooClHY0Vf/rFyUyuPRNEkawARaFzLMQcXLSEyPk=

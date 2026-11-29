@@ -140,3 +140,25 @@ sysc-shell ipc plugin.action '{"plugin_id":"org.sysc.lid-guard","service_id":"li
 
 The IPC method returns after the host queues the request. The plugin sends
 `service.status` after it observes the result.
+
+## Notification buttons
+
+From protocol minor 29 the actions in `v1.NotifyParams.Actions` appear as
+buttons on the toast, and a click comes back to the plugin that posted it as
+`notify.action` (`*v1.NotifyActionEvent{ID, Key}`). `Key` is the action's key;
+`ID` is the notification service's id, not the `notify` call's result. Add an
+action with the key `default` and an empty label to hear a click on the toast
+body. A click carries no view revision, so don't apply the stale-revision
+check to it. Only the session that posted the toast hears the click: a plugin
+restarted since then gets nothing. The daemon needs sysc-notify 0.2.0 or later
+to show the buttons; an older one shows the toast without them. bitsub
+(`cmd/sysc-plugin-bitsub`) follows this pattern.
+
+## Coloured text
+
+From protocol minor 30 a text node can carry `spans` instead of `text`:
+`[]v1.TextSpan{Text, Tone}`, up to 64, with tones from the node tone set. The
+host measures and wraps the node as the spans joined, so lint results don't
+change; only the paint is coloured run by run. A host below 30 refuses a view
+with spans, so check the negotiated minor (`v1.TextSpansMinor`) and send
+`text` to an older host. bitsub's header shows how.
