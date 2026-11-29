@@ -118,8 +118,8 @@ type addIn struct {
 	Currency       string `json:"currency" jsonschema:"ISO 4217 code of the price, e.g. AUD, USD, EUR"`
 	Cycle          string `json:"cycle" jsonschema:"day, week, month or year"`
 	Interval       int    `json:"interval,omitempty" jsonschema:"Cycles between charges, 1 to 36; 3 with month is quarterly. Default 1"`
-	AnchorDate     string `json:"anchor_date,omitempty" jsonschema:"First real charge date, YYYY-MM-DD. For trials, omit and set trial_end"`
-	TrialEnd       string `json:"trial_end,omitempty" jsonschema:"Last day of a free trial, YYYY-MM-DD; the first charge is assumed that day"`
+	AnchorDate     string `json:"anchor_date,omitempty" jsonschema:"The next or most recent real charge date, YYYY-MM-DD; for an old subscription not its original sign-up date. For trials, omit and set trial_end"`
+	TrialEnd       string `json:"trial_end,omitempty" jsonschema:"The date the trial converts and the first charge is taken, YYYY-MM-DD: the date the vendor says billing starts"`
 	Intent         string `json:"intent,omitempty" jsonschema:"keep, cancel or undecided. Only set what the owner said; default undecided"`
 	URL            string `json:"url,omitempty" jsonschema:"Vendor account or billing page, http(s)"`
 	Category       string `json:"category,omitempty" jsonschema:"Free text, e.g. Streaming or AI and LLMs"`
@@ -138,7 +138,7 @@ type updateIn struct {
 	Cycle         *string `json:"cycle,omitempty"`
 	Interval      *int    `json:"interval,omitempty"`
 	AnchorDate    *string `json:"anchor_date,omitempty" jsonschema:"YYYY-MM-DD"`
-	TrialEnd      *string `json:"trial_end,omitempty" jsonschema:"YYYY-MM-DD"`
+	TrialEnd      *string `json:"trial_end,omitempty" jsonschema:"New date the trial converts and the first charge is taken, YYYY-MM-DD; later renewals follow it unless anchor_date is also given"`
 	ClearTrialEnd bool    `json:"clear_trial_end,omitempty" jsonschema:"Remove the trial end (the trial was converted or never existed)"`
 	Intent        *string `json:"intent,omitempty" jsonschema:"keep, cancel or undecided; only what the owner said"`
 	URL           *string `json:"url,omitempty"`
@@ -236,8 +236,8 @@ func NewServer(svc *service.Service, version string, auth *httpapi.Auth) *mcp.Se
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "add_subscription",
 		Description: "Record a new subscription or free trial. Required: name, amount, currency, cycle, and anchor_date (first real " +
-			"charge) or trial_end. Leave intent undecided unless the owner said keep or cancel. Refuses a name that already " +
-			"exists; update that entry instead."},
+			"charge) or trial_end. Leave intent undecided unless the owner said keep or cancel. Refuses a name matching an active " +
+			"entry (ignoring case and spaces); update that entry instead. A cancelled entry does not block adding it again."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in addIn) (*mcp.CallToolResult, subscriptionOut, error) {
 			s, err := svc.Add(ctx, actorOf(auth, req), service.AddInput{
 				Name: in.Name, URL: in.URL, Amount: in.Amount, Currency: in.Currency, Cycle: subs.Cycle(in.Cycle),
@@ -249,7 +249,8 @@ func NewServer(svc *service.Service, version string, auth *httpapi.Auth) *mcp.Se
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "update_subscription",
 		Description: "Change fields of a subscription; omitted fields stay as they are. Use it for price changes, new dates " +
-			"and corrections. Every change is kept in the audit log."},
+			"and corrections. A new trial_end moves the renewals with it; a new cycle or interval starts from the next charge " +
+			"unless anchor_date is given. Every change is kept in the audit log."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in updateIn) (*mcp.CallToolResult, subscriptionOut, error) {
 			s, err := svc.Update(ctx, actorOf(auth, req), in.ID, service.UpdateInput{
 				Name: in.Name, URL: in.URL, Amount: in.Amount, Currency: in.Currency, Cycle: (*subs.Cycle)(in.Cycle),
@@ -278,7 +279,8 @@ func NewServer(svc *service.Service, version string, auth *httpapi.Auth) *mcp.Se
 			return finish(ctx, s, err, "")
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "record_charge",
-		Description: "Record an actual charge seen on a statement or receipt; the amount may differ from the list price."},
+		Description: "Record an actual charge seen on a statement or receipt; the amount may differ from the list price. It replaces the " +
+			"charge bitsub assumed for that renewal, so the payment is counted once."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in chargeIn) (*mcp.CallToolResult, chargeOut, error) {
 			c, err := svc.RecordCharge(ctx, actorOf(auth, req), in.ID, in.Date, in.Amount, in.Currency)
 			if err != nil {
@@ -297,7 +299,8 @@ func NewServer(svc *service.Service, version string, auth *httpapi.Auth) *mcp.Se
 			return list(svc.Upcoming(ctx, in.Days))
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "totals",
-		Description: "Spending in AUD: per month and per year for subscriptions being kept, and everything due in the next 30 days."},
+		Description: "Spending in AUD: per month and per year for active subscriptions that are not being cancelled and not in a free " +
+			"trial (undecided ones count), plus everything due in the next 30 days, cancelling ones included."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, totalsOut, error) {
 			t, err := svc.Totals(ctx)
 			if err != nil {
