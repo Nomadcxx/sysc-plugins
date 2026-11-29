@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/Nomadcxx/sysc-plugins/plugins/bitsub/server/store"
 	"github.com/Nomadcxx/sysc-plugins/plugins/bitsub/subs"
@@ -80,7 +81,21 @@ func dueCharges(sub subs.Subscription, history []subs.Charge, through subs.Date)
 		if sub.TrialEnd != nil && d.Before(*sub.TrialEnd) || (len(out) > 0 && d == out[0]) {
 			continue
 		}
+		// A charge the owner recorded a few days early already paid this one.
+		if slices.ContainsFunc(history, func(c subs.Charge) bool { return c.Kind == subs.Recorded && sameRenewal(sub, c.Date, d) }) {
+			continue
+		}
 		out = append(out, d)
 	}
 	return out
+}
+
+// sameRenewal reports whether a charge on a and a renewal on b are the same
+// payment: within a week of each other, or half a cycle on shorter plans, so
+// a card charged early or posted late still matches its renewal.
+func sameRenewal(sub subs.Subscription, a, b subs.Date) bool {
+	days := map[subs.Cycle]int{subs.Day: 1, subs.Week: 7, subs.Month: 28, subs.Year: 365}[sub.Cycle] * sub.Interval
+	window := min(7, days/2)
+	gap := subs.DaysBetween(a, b)
+	return gap >= -window && gap <= window
 }

@@ -323,7 +323,7 @@ func hasItem(items []subs.Item, id string) bool {
 // only records where the server is, so history is never replayed.
 func (s *session) relay(ctx context.Context, snap subs.Snapshot) {
 	if s.haveSeq && snap.LastSeq >= s.lastSeq {
-		for _, n := range bitsub.Fresh(snap.Notifications, s.lastSeq, s.env.now()) {
+		for _, n := range bitsub.Fresh(snap.Notifications, snap.Items, s.lastSeq, s.env.now()) {
 			s.notify(ctx, n)
 		}
 	}

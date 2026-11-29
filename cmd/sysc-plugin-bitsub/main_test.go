@@ -412,7 +412,10 @@ func TestRestartDoesNotRepeatNotifications(t *testing.T) {
 
 func TestNormalNotificationTimesOut(t *testing.T) {
 	f := newFakeServer(t)
-	f.set(func(f *fakeServer) { f.notes = []subs.Notification{note(1, time.Minute), note(2, 13*time.Hour)} })
+	f.set(func(f *fakeServer) {
+		f.items = []subs.Item{netflix(subs.Undecided)}
+		f.notes = []subs.Notification{note(1, time.Minute), note(2, 13*time.Hour)}
+	})
 	h := start(t, hostOptions{config: clientConfig(t, f.srv.URL), state: map[string]json.RawMessage{"last_seq": json.RawMessage("0")}})
 	select {
 	case n := <-h.notifications:
@@ -427,7 +430,10 @@ func TestNormalNotificationTimesOut(t *testing.T) {
 
 func TestNoActionsBelowMinor29(t *testing.T) {
 	f := newFakeServer(t)
-	f.set(func(f *fakeServer) { f.notes = []subs.Notification{note(1, time.Minute)} })
+	f.set(func(f *fakeServer) {
+		f.items = []subs.Item{netflix(subs.Undecided)}
+		f.notes = []subs.Notification{note(1, time.Minute)}
+	})
 	h := start(t, hostOptions{minor: 28, config: clientConfig(t, f.srv.URL), state: map[string]json.RawMessage{"last_seq": json.RawMessage("0")}})
 	select {
 	case n := <-h.notifications:
@@ -550,7 +556,10 @@ func TestActionsAttachedFromMinor29(t *testing.T) {
 	f := newFakeServer(t)
 	n := note(1, time.Minute)
 	n.Actions = []subs.Action{{Key: "keep:netflix", Label: "Keep"}, {Key: "cancel:netflix", Label: "Cancel"}}
-	f.set(func(f *fakeServer) { f.notes = []subs.Notification{n} })
+	f.set(func(f *fakeServer) {
+		f.items = []subs.Item{netflix(subs.Undecided)}
+		f.notes = []subs.Notification{n}
+	})
 	h := start(t, hostOptions{minor: 30, config: clientConfig(t, f.srv.URL), state: map[string]json.RawMessage{"last_seq": json.RawMessage("0")}})
 	select {
 	case got := <-h.notifications:

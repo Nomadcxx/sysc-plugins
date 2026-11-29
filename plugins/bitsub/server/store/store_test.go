@@ -57,7 +57,7 @@ func TestOpenAppliesMigrationsOnceAndIsIdempotent(t *testing.T) {
 		})
 		return v
 	}
-	if v := version(st); v != "1" {
+	if v := version(st); v != "2" {
 		t.Fatalf("schema_version %q", v)
 	}
 	st.Close()
@@ -66,7 +66,7 @@ func TestOpenAppliesMigrationsOnceAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v := version(st2); v != "1" {
+	if v := version(st2); v != "2" {
 		t.Fatalf("reopen schema_version %q", v)
 	}
 	fi, err := os.Stat(path)
@@ -156,7 +156,7 @@ func TestSoftDeletedHiddenFromFindByNormName(t *testing.T) {
 		}
 		return err
 	})
-	if NormName("  Netflix \t Premium ") != "netflix premium" {
+	if NormName("  Netflix \t Premium ") != "netflixpremium" {
 		t.Error(NormName("  Netflix \t Premium "))
 	}
 }
@@ -326,4 +326,72 @@ func TestBackupDailyKeepsFourteen(t *testing.T) {
 	if err := backup.Tx(ctx, func(tx *Tx) error { _, err := tx.GetSubscription("a"); return err }); err != nil {
 		t.Fatalf("backup unreadable: %v", err)
 	}
+}
+
+// A critical step's email stays queued until it is sent, so a mail failure
+// or a restart does not lose it.
+func TestPendingEmails(t *testing.T) {
+	st, path := openTemp(t)
+	n := subs.Notification{SubscriptionID: "a", Summary: "Grok trial ends tomorrow", Body: "A$30.00/mo", Urgency: "critical",
+		IssuedAt: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
+	var critical int64
+	tx(t, st, func(tx *Tx) error {
+		seq, _, err := tx.InsertNotification("trial:2026-12-02:1:a", n)
+		if err != nil {
+			return err
+		}
+		critical = seq
+		if _, _, err := tx.InsertNotification("keep:2026-12-02:1:b", n); err != nil { // no email
+			return err
+		}
+		return tx.MarkEmailPending(critical)
+	})
+	st.Close()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tx(t, st, func(tx *Tx) error {
+		pending, err := tx.PendingEmails()
+		if err != nil {
+			return err
+		}
+		if len(pending) != 1 || pending[0].Seq != critical || pending[0].Summary != n.Summary || pending[0].Body != n.Body || !pending[0].IssuedAt.Equal(n.IssuedAt) {
+			t.Fatalf("pending %+v", pending)
+		}
+		return tx.ClearEmailPending(critical)
+	})
+	tx(t, st, func(tx *Tx) error {
+		pending, err := tx.PendingEmails()
+		if len(pending) != 0 {
+			t.Fatalf("still pending after clear: %+v", pending)
+		}
+		return err
+	})
+}
+
+// Rows written under an older NormName are re-normalised on open, so the
+// duplicate check sees them.
+func TestOpenRefreshesNormNames(t *testing.T) {
+	st, path := openTemp(t)
+	s := subs.Subscription{ID: "a", Name: "Super Grok", Price: subs.Money{Minor: 3000, Currency: "USD"}, Cycle: subs.Month,
+		Interval: 1, Anchor: subs.MustDate("2026-12-07"), Intent: subs.Undecided, Status: subs.Active}
+	tx(t, st, func(tx *Tx) error { return tx.InsertSubscription(s) })
+	if _, err := st.db.Exec(`UPDATE subscriptions SET norm_name='super grok'`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tx(t, st, func(tx *Tx) error {
+		got, err := tx.FindByNormName(NormName("SuperGrok"))
+		if len(got) != 1 {
+			t.Fatalf("FindByNormName after reopen = %+v", got)
+		}
+		return err
+	})
 }

@@ -195,7 +195,8 @@ func checkDuplicate(tx *store.Tx, name, selfID string, allow bool) error {
 		return err
 	}
 	for _, f := range found {
-		if f.ID != selfID {
+		// A cancelled entry keeps its history but doesn't block signing up again.
+		if f.ID != selfID && f.Status == subs.Active {
 			return &DuplicateError{Existing: f}
 		}
 	}
@@ -281,6 +282,17 @@ func (s *Service) Update(ctx context.Context, actor, id string, in UpdateInput) 
 			}
 			sub.TrialEnd = &d
 		}
+		// Without a new anchor, renewals follow the change: the first charge
+		// is on a new trial end, as Add assumes, and a new cycle or interval
+		// starts from the next charge the old plan would have made.
+		if in.AnchorDate == nil {
+			switch {
+			case in.TrialEnd != nil:
+				sub.Anchor = *sub.TrialEnd
+			case in.Cycle != nil || in.Interval != nil:
+				sub.Anchor = subs.ItemOf(before, rates, today).Target
+			}
+		}
 		if in.Intent != nil {
 			if err := validIntent(*in.Intent); err != nil {
 				return err
@@ -345,6 +357,12 @@ func (s *Service) SetIntent(ctx context.Context, actor, id string, intent subs.I
 		}
 		if sub.Status != subs.Active {
 			return invalid("id", "subscription is already cancelled")
+		}
+		// Repeating the intent changes nothing: saying "cancel" again is not
+		// a confirmation, so a probably-charged nag must keep going.
+		if sub.Intent == intent {
+			after = sub
+			return nil
 		}
 		before := sub
 		sub.Intent, sub.UpdatedAt = intent, s.now().UTC()
@@ -421,13 +439,37 @@ func (s *Service) RecordCharge(ctx context.Context, actor, id, date, amount, cur
 				return err
 			}
 		}
+		// The real charge replaces the assumed one for the same renewal, so
+		// the payment is counted once.
+		history, err := tx.ChargesFor(sub.ID)
+		if err != nil {
+			return err
+		}
+		var replaced *subs.Charge
+		for i, h := range history {
+			if h.Kind != subs.Assumed || !sameRenewal(sub, h.Date, d) {
+				continue
+			}
+			if replaced == nil || abs(subs.DaysBetween(h.Date, d)) < abs(subs.DaysBetween(replaced.Date, d)) {
+				replaced = &history[i]
+			}
+		}
 		c = chargeAt(sub.ID, d, price, rates, known, subs.Recorded)
+		if replaced != nil {
+			if err := tx.DeleteCharge(replaced.ID); err != nil {
+				return err
+			}
+		}
 		if err := tx.InsertCharge(c); errors.Is(err, store.ErrExists) {
 			return invalid("date", "a charge is already recorded on %s", d)
 		} else if err != nil {
 			return err
 		}
-		return tx.Audit(actor, "record_charge", sub.ID, nil, c)
+		var before any
+		if replaced != nil {
+			before = *replaced
+		}
+		return tx.Audit(actor, "record_charge", sub.ID, before, c)
 	})
 	return c, err
 }
@@ -646,4 +688,11 @@ func (s *Service) Restore(ctx context.Context, actor, id string) error {
 		}
 		return tx.Audit(actor, "restore", sub.ID, before, sub)
 	})
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }

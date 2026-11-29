@@ -78,14 +78,24 @@ func TestRolloverTrialConvertsAndFlagsProbablyCharged(t *testing.T) {
 	if !it.ProbablyCharged || it.Target.String() != "2027-12-02" || it.TargetKind != subs.TargetRenewal {
 		t.Fatalf("item %+v", it)
 	}
-	// Setting intent again after the charge starts a fresh decision: not flagged.
+	// Saying "cancel" again is not a confirmation: the nag continues (spec §5).
 	h.clock.set("2026-12-04")
 	if _, err := h.svc.SetIntent(ctx, "test", s.ID, subs.Cancel); err != nil {
 		t.Fatal(err)
 	}
 	snap, _ = h.svc.Snapshot(ctx, 0)
+	if !snap.Items[0].ProbablyCharged {
+		t.Fatal("repeating cancel cleared the probably-charged flag")
+	}
+	// Changing the intent and back is a fresh decision: not flagged.
+	for _, intent := range []subs.Intent{subs.Keep, subs.Cancel} {
+		if _, err := h.svc.SetIntent(ctx, "test", s.ID, intent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, _ = h.svc.Snapshot(ctx, 0)
 	if snap.Items[0].ProbablyCharged {
-		t.Fatal("still flagged after a new intent")
+		t.Fatal("still flagged after a new decision")
 	}
 }
 

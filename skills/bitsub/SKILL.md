@@ -36,8 +36,11 @@ Claude Code (`claude mcp add --help`, Claude Code 2.1):
 claude mcp add --transport http bitsub http://<host>:7733/mcp --header "Authorization: Bearer <token>"
 ```
 
-Codex (`codex mcp add --help`, codex-cli 0.172; https://developers.openai.com/codex/mcp). The token is read
-from an environment variable:
+Codex and opencode read the token from an environment variable. When both run on one machine, give each its
+own token and its own variable (for example `BITSUB_TOKEN_CODEX` and `BITSUB_TOKEN_OPENCODE`) so the audit log
+can tell them apart; the examples below use `BITSUB_TOKEN`.
+
+Codex (`codex mcp add --help`, codex-cli 0.172; https://developers.openai.com/codex/mcp):
 
 ```sh
 export BITSUB_TOKEN=<token>
@@ -72,17 +75,29 @@ opencode (V2 config, https://opencode.ai/docs/mcp-servers/; `opencode mcp add --
 
 ## Recording rules
 
-1. **Search first.** Call `list_subscriptions` (use `text` with the vendor name) before adding anything. If it
-   exists, use `update_subscription` instead. `add_subscription` refuses a name that already exists; only pass
-   `allow_duplicate: true` when the owner really has two separate subscriptions with the same name.
+1. **Search first.** Call `list_subscriptions` (use `text` with the vendor name) before adding anything. If an
+   active entry exists, use `update_subscription` instead. `add_subscription` refuses a name that matches an
+   active entry, ignoring case and spaces ("Super Grok" is "SuperGrok"); only pass `allow_duplicate: true` when
+   the owner really has two separate subscriptions with the same name.
+   - `list_subscriptions` shows active entries only. If the owner is signing up again for something they
+     cancelled, add it as a new entry; the cancelled one keeps its history (`status: "cancelled"` lists it).
+     Never update a cancelled entry to bring it back: it stays cancelled and gets no reminders.
 2. **Required fields:** `name`, `amount`, `currency`, `cycle`, and either `anchor_date` or `trial_end`.
    - `amount` is a decimal string in the original currency, e.g. `"20"` or `"139.00"`. Never convert it to AUD
      yourself; bitsub does that.
-   - `currency` is the ISO code the vendor charges in (`USD`, `EUR`, `AUD`, ...).
+   - `currency` is the ISO code the vendor charges in (`USD`, `EUR`, `AUD`, ...). If bitsub rejects the code
+     (it supports the currencies its exchange-rate source publishes), ask the owner what the charge is on their
+     statement, record that amount in `AUD`, and put the original price in `notes`.
    - `cycle` is `day`, `week`, `month` or `year`; `interval` 3 with `month` is quarterly.
-   - `anchor_date` is the first real charge date (`YYYY-MM-DD`).
-3. **Trials:** set `trial_end` to the last day of the trial and the price that applies afterwards. Leave
-   `anchor_date` out; the first charge is assumed on `trial_end`.
+   - `anchor_date` is a real charge date (`YYYY-MM-DD`): the next one, or the most recent one. For a
+     subscription the owner has had for a while, use the latest charge they remember, never the original
+     sign-up date: bitsub assumes a charge on every renewal since the anchor.
+3. **Trials:** set `trial_end` to the date the trial converts and the first charge is taken: the date the
+   vendor says billing starts. If the owner only knows the last free day, `trial_end` is the day after it. Set
+   `amount` to the price that applies after the trial. Leave `anchor_date` out; later renewals follow from
+   `trial_end`.
+   - If the owner doesn't know the price after the trial, ask them. Never guess a price: `amount` must be
+     above zero, and a made-up figure ends up in their totals.
 4. **Intent:** set `intent` only when the owner said it. Otherwise leave it out (it defaults to `undecided`)
    and ask them whether they want to keep it. bitsub keeps reminding them until they decide.
 5. **Never record a card number.** `payment_label` is for something like `Visa ··21` or `PayPal`. bitsub rejects
@@ -94,7 +109,11 @@ opencode (V2 config, https://opencode.ai/docs/mcp-servers/; `opencode mcp add --
 8. `confirm_cancelled` only after the owner says they have cancelled. Pass `access_until` if they mention when
    access ends.
 9. `record_charge` when the owner reports an actual charge, especially when the amount differs from the list
-   price.
+   price. It replaces the charge bitsub assumed for that renewal, so the payment is counted once.
+10. **Changing dates and plans:** pass only what changed to `update_subscription`. A new `trial_end` moves the
+    later renewals with it. A new `cycle` or `interval` starts from the next charge date the old plan would
+    have had. If the owner gives a new charge date, pass it as `anchor_date` too. Don't rename an entry onto a
+    name another active entry uses; ask the owner which entry is right.
 
 ## Reporting
 
@@ -104,8 +123,9 @@ cycle after the AUD figure. Use the `price_display` field from tool results as i
 - `A$31.01/mo (US$20.00)`
 - `A$18.99/mo`
 
-`totals` gives the monthly and yearly spend for subscriptions being kept, plus everything due in the next 30
-days. If `approx` is true, say the AUD figures are approximate (an exchange rate is missing or stale).
+`totals` gives the monthly and yearly spend for active subscriptions that are not being cancelled and not in a
+free trial (undecided ones count), plus everything due in the next 30 days, cancelling ones included. If
+`approx` is true, say the AUD figures are approximate (an exchange rate is missing or stale).
 
 ## Tools
 
@@ -127,7 +147,7 @@ work around it.
 
 ## Examples
 
-**"I just started a Grok trial, it ends 7 Dec, US$30/month after."**
+**"I just started a Grok trial, it ends 7 Dec, US$30/month after."** (Billing starts on 7 Dec.)
 `list_subscriptions` with `text: "grok"` finds nothing, so:
 `add_subscription {name: "SuperGrok", amount: "30", currency: "USD", cycle: "month", trial_end: "2026-12-07"}`.
 Then ask: "Do you want to keep it after the trial? I've left it undecided, so bitsub will remind you before 7

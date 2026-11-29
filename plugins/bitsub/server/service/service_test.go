@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -347,5 +348,138 @@ func TestActiveReturnsLiveSubscriptions(t *testing.T) {
 	got, err := h.svc.Active(ctx)
 	if err != nil || len(got) != 1 || got[0].ID != a.ID {
 		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+// Spaces don't make a different subscription: "Super Grok" is "SuperGrok".
+func TestAddRefusesDuplicateIgnoringSpaces(t *testing.T) {
+	svc := newTestService(t, "2026-11-29")
+	mustAdd(t, svc, AddInput{Name: "SuperGrok", Amount: "30", Currency: "USD", Cycle: subs.Month, TrialEnd: "2026-12-07"})
+	_, err := svc.Add(ctx, "test", AddInput{Name: "Super  Grok", Amount: "30", Currency: "USD", Cycle: subs.Month, TrialEnd: "2026-12-07"})
+	if !errors.As(err, new(*DuplicateError)) {
+		t.Fatalf("Super Grok accepted beside SuperGrok: %v", err)
+	}
+}
+
+// A subscription the owner cancelled doesn't block signing up again: the
+// new one is tracked and the old one keeps its history.
+func TestReAddAfterCancellation(t *testing.T) {
+	h := newHarness(t, "2026-11-29")
+	old := mustAdd(t, h.svc, netflix())
+	if _, err := h.svc.ConfirmCancelled(ctx, "test", old.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	again, err := h.svc.Add(ctx, "test", netflix())
+	if err != nil {
+		t.Fatalf("re-subscribing refused: %v", err)
+	}
+	if again.ID == old.ID || again.Status != subs.Active {
+		t.Fatalf("re-added %+v", again)
+	}
+	if _, err := h.svc.Add(ctx, "test", netflix()); !errors.As(err, new(*DuplicateError)) {
+		t.Fatalf("a duplicate of the active entry was accepted: %v", err)
+	}
+}
+
+// Changing when a trial ends, or how often a plan renews, without naming a
+// new anchor keeps the renewal dates consistent with the change.
+func TestUpdateReanchorsTrialAndCycle(t *testing.T) {
+	h := newHarness(t, "2026-11-29")
+	grok := mustAdd(t, h.svc, AddInput{Name: "Grok", Amount: "30", Currency: "USD", Cycle: subs.Month, TrialEnd: "2026-12-07"})
+	end := "2026-12-14"
+	got, err := h.svc.Update(ctx, "test", grok.ID, UpdateInput{TrialEnd: &end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Anchor.String() != "2026-12-14" {
+		t.Fatalf("trial extended to 14 Dec, anchor %s", got.Anchor)
+	}
+
+	stan := mustAdd(t, h.svc, AddInput{Name: "Stan", Amount: "17", Currency: "AUD", Cycle: subs.Month, AnchorDate: "2026-11-15"})
+	year := subs.Year
+	got, err = h.svc.Update(ctx, "test", stan.ID, UpdateInput{Cycle: &year})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Anchor.String() != "2026-12-15" {
+		t.Fatalf("switched to yearly, anchor %s; want the next charge, 2026-12-15", got.Anchor)
+	}
+
+	spotify := mustAdd(t, h.svc, AddInput{Name: "Spotify", Amount: "13.99", Currency: "AUD", Cycle: subs.Month, TrialEnd: "2026-12-03"})
+	end, anchor := "2026-12-10", "2026-12-20"
+	got, err = h.svc.Update(ctx, "test", spotify.ID, UpdateInput{TrialEnd: &end, AnchorDate: &anchor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Anchor.String() != "2026-12-20" {
+		t.Fatalf("explicit anchor overridden: %s", got.Anchor)
+	}
+
+	h.clock.set("2027-01-01")
+	if _, err := h.svc.Rollover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := h.svc.Snapshot(ctx, 0)
+	for _, it := range snap.Items {
+		if it.ID == grok.ID && it.Target.String() != "2027-01-14" {
+			t.Fatalf("Grok renews %s after the extended trial; want 2027-01-14", it.Target)
+		}
+	}
+	if got := charges(t, h.st, grok.ID); len(got) != 1 || got[0].Date.String() != "2026-12-14" {
+		t.Fatalf("Grok charges %+v", got)
+	}
+}
+
+// Recording the real charge for a renewal replaces the assumed one, so the
+// graph counts it once, whether the owner reports it after the renewal
+// passed or the card was charged a few days early (spec §5).
+func TestRecordChargeReplacesAssumedRenewal(t *testing.T) {
+	h := newHarness(t, "2026-11-29")
+	stan := mustAdd(t, h.svc, AddInput{Name: "Stan", Amount: "17", Currency: "AUD", Cycle: subs.Month, AnchorDate: "2026-11-05"})
+	if _, err := h.svc.Rollover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := charges(t, h.st, stan.ID); len(got) != 1 || got[0].Kind != subs.Assumed {
+		t.Fatalf("before recording: %+v", got)
+	}
+	if _, err := h.svc.RecordCharge(ctx, "test", stan.ID, "2026-11-07", "17.50", ""); err != nil {
+		t.Fatal(err)
+	}
+	got := charges(t, h.st, stan.ID)
+	if len(got) != 1 || got[0].Kind != subs.Recorded || got[0].Date.String() != "2026-11-07" || got[0].Amount.Minor != 1750 {
+		t.Fatalf("after recording the bank's posting date: %+v", got)
+	}
+
+	netflix := mustAdd(t, h.svc, AddInput{Name: "Netflix", Amount: "18.99", Currency: "AUD", Cycle: subs.Month, AnchorDate: "2026-12-14"})
+	h.clock.set("2026-12-12")
+	if _, err := h.svc.RecordCharge(ctx, "test", netflix.ID, "2026-12-12", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.set("2026-12-20")
+	if _, err := h.svc.Rollover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := charges(t, h.st, netflix.ID); len(got) != 1 || got[0].Kind != subs.Recorded {
+		t.Fatalf("an early charge was assumed again on the renewal: %+v", got)
+	}
+}
+
+// On a weekly plan a recorded charge matches only its own week.
+func TestRecordChargeWeeklyKeepsNextWeek(t *testing.T) {
+	h := newHarness(t, "2026-11-20")
+	s := mustAdd(t, h.svc, AddInput{Name: "Paper", Amount: "5", Currency: "AUD", Cycle: subs.Week, AnchorDate: "2026-11-02"})
+	if _, err := h.svc.Rollover(ctx); err != nil { // assumes 2, 9 and 16 Nov
+		t.Fatal(err)
+	}
+	if _, err := h.svc.RecordCharge(ctx, "test", s.ID, "2026-11-10", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	var dates []string
+	for _, c := range charges(t, h.st, s.ID) {
+		dates = append(dates, c.Date.String()+":"+string(c.Kind))
+	}
+	want := "[2026-11-02:assumed 2026-11-10:recorded 2026-11-16:assumed]"
+	if fmt.Sprint(dates) != want {
+		t.Fatalf("charges %v, want %s", dates, want)
 	}
 }

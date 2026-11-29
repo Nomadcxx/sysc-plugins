@@ -1,6 +1,6 @@
 # bitsub: subscription tracker for sysc-shell and its agents
 
-Date: 2026-11-29 · Status: approved in conversation, pending plan · Repos: sysc-plugins (plugin, service, skill), sysc-shell (two protocol additions)
+Date: 2026-11-29 · Status: implemented (see Errata, 2026-11-30) · Repos: sysc-plugins (plugin, service, skill), sysc-shell (two protocol additions)
 
 ## 1. Intent
 
@@ -279,3 +279,24 @@ The exact MCP SDK version, the module layout inside `server/`, the SQL schema de
 ## Immediate note
 
 The SuperGrok trial must be cancelled before 8 Dec 2026, and bitsub won't be running by then. The owner should put that one in their calendar by hand.
+
+## Errata (2026-11-30)
+
+Corrections found while building and deploying it; the code follows these.
+
+- §4/§9: `trial_end` is the date the trial converts and the first charge is taken, not the last free day.
+  Near-duplicate names compare ignoring case and all whitespace, and only active entries count: a cancelled
+  entry doesn't block adding the same service again.
+- §5: a recorded charge replaces the assumed charge for the same renewal (within a week, or half a cycle on
+  shorter plans). Changing `trial_end`, `cycle` or `interval` without `anchor_date` re-anchors the renewals.
+  Setting the intent a subscription already has changes nothing, so repeating "cancel" keeps a probably-charged
+  nag going.
+- §7: a critical step's email is queued and retried with backoff until sent; one still unsent after a day is
+  dropped. Critical reminders stay on screen until dismissed: the plugin asks for the server default, and
+  sysc-notify keeps critical toasts until they are dismissed. A plugin cannot make a non-critical toast
+  persistent; bitsub doesn't need to.
+- §11B: hosts below minor 30 refuse a view with `spans` rather than ignoring the field, because the plugin
+  decoder is strict. Spans carry no per-run `bold`; it would change the measured width.
+- §13: desktop plugins are installed as `~/.config/sysc-shell/plugins/<id>` symlinks into
+  `~/.local/share/sysc-plugins/builds/<rev>/`, not `~/sysc-plugins-deploy/<rev>`. Under systemd, `gog_bin`
+  must be an absolute path.
