@@ -34,6 +34,7 @@ it.
 | **Phone Connect** | A paired phone's battery, notifications and recent photos, over KDE Connect | `kdeconnect-cli` |
 | **Pomodoro Timer** | Work and break sessions in the bar | |
 | **Privacy Audit** | Read-only privacy grades and VPN checks in the Control Centre | `privacybit` (optional) |
+| **PrivadoVPN** | Turn PrivadoVPN on and off, and choose a country or city | NetworkManager, a desktop keyring and a PrivadoVPN subscription |
 | **ProtonVPN** | Quick connect, server picker and protection status | `protonvpn` |
 | **Screen Recorder** | Record the screen or a window, with optional audio and a replay buffer | `gpu-screen-recorder` |
 | **Screenshot** | Region, window or screen capture from a bar button, using the shell's own capture engine | |

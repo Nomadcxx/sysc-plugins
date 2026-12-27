@@ -76,6 +76,12 @@
     "license": "MIT",
     "homepage": "https://github.com/Nomadcxx/sysc-plugins"
   },
+  "org.sysc.privadovpn": {
+    "category": "utilities",
+    "author": "Nomadcxx",
+    "license": "MIT",
+    "homepage": "https://github.com/Nomadcxx/sysc-plugins"
+  },
   "org.sysc.protonvpn": {
     "category": "utilities",
     "author": "Nomadcxx",
