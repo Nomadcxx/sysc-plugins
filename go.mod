@@ -6,15 +6,21 @@ module github.com/Nomadcxx/sysc-plugins
 // mime/multipart flaws fixed in go1.26.9 (GO-2026-6617, -6613, -6612, -6611,
 // -6610, -6608). CI reads this directive for the toolchain it installs, so
 // the floor here is the floor everywhere.
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/HugoSmits86/nativewebp v1.3.0
-	github.com/Nomadcxx/sysc-shell v0.3.1-0.20261129152414-c47a613003a0
+	github.com/Nomadcxx/sysc-shell v0.4.1-0.20261228061218-8eb66afa9e58
 	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/image v0.47.0
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.61.0
+)
+
+require (
+	github.com/Nomadcxx/sysc-wayland v0.3.3 // indirect
+	github.com/Wifx/gonetworkmanager/v2 v2.2.0 // indirect
+	github.com/thegrumpylion/xkb-go v0.1.0 // indirect
 )
 
 require (
