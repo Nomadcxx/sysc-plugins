@@ -229,7 +229,7 @@ func (c *commandcodeCollector) Fetch(ctx context.Context) (ProviderReport, error
 	}
 	rep.Windows = wins
 	if out.Credits.MonthlyCredits != nil {
-		rep.Credits = out.Credits.MonthlyCredits
+		rep.Credits, rep.CreditsLabel = out.Credits.MonthlyCredits, "Monthly credits"
 	}
 	rep.State = StateFresh
 	return rep, nil
@@ -384,6 +384,11 @@ func (c *minimaxCollector) key() (string, *ErrSetup) {
 	keyFile := filepath.Join(c.env.home(), ".minimax", "api_key")
 	tried = append(tried, keyFile)
 	if k := keyFromFile(keyFile); k != "" {
+		return k, nil
+	}
+	authPath := openCodeAuthPath(c.env)
+	tried = append(tried, authPath+" (minimax-coding-plan)")
+	if k := openCodeAPIKey(authPath, "minimax-coding-plan"); k != "" {
 		return k, nil
 	}
 	// A sibling app's config is the last link: its stored key works for this

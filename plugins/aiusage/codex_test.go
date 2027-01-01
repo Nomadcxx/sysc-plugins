@@ -45,10 +45,10 @@ func TestSnapshotNewestByEventTimestamp(t *testing.T) {
 	// The older file on disk carries the newer event: it must win.
 	writeSession(t, sessions, "2026/09/roll-a.jsonl",
 		`{"timestamp":"2026-09-19T12:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","plan_type":"plus","primary":{"used_percent":20,"window_minutes":300,"resets_at":1787224800},"secondary":{"used_percent":35,"window_minutes":10080,"resets_at":1787743200}}}}`+"\n",
-		base.Add(-2*time.Hour))
+		time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC))
 	writeSession(t, sessions, "2026/09/roll-b.jsonl",
 		`{"timestamp":"2026-09-19T11:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":99,"window_minutes":300,"resets_at":1787224800}}}}`+"\n",
-		base.Add(-1*time.Hour))
+		time.Date(2026, 9, 19, 13, 0, 0, 0, time.UTC))
 
 	rep, err := NewSnapshot(homeEnv(home)).Fetch(t.Context())
 	if err != nil {

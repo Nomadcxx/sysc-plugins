@@ -69,99 +69,74 @@ func (r snapshotRow) valid() (time.Time, bool) {
 	return ts, true
 }
 
-const tailChunk = 64 << 10
+const (
+	tailChunk    = 64 << 10
+	maxTailChunk = 4 << 20
+)
 
-// lastSnapshot scans a session file backwards in chunks and returns the last
-// valid quota row. Only the tail of a session file is ever read, so a large
-// history costs its tail, not its whole length.
+// lastSnapshot scans a session file backwards and returns the last valid
+// quota row. Only the tail is read, so a large history costs its tail, not
+// its whole length. Chunks grow as the scan goes on, which keeps one very
+// long line from being copied once per small chunk.
 func lastSnapshot(path string) (snapshotRow, time.Time, bool, error) {
-	var out snapshotRow
-	var outTime time.Time
 	f, err := os.Open(path)
 	if err != nil {
-		return out, outTime, false, err
+		return snapshotRow{}, time.Time{}, false, err
 	}
 	defer f.Close()
 
-	size, err := f.Seek(0, io.SeekEnd)
+	pos, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
-		return out, outTime, false, err
+		return snapshotRow{}, time.Time{}, false, err
 	}
-	var buf []byte
-	scanned := 0 // buf[scanned:] holds complete lines already considered
-	for pos := size; pos > 0; {
-		chunk := int64(tailChunk)
-		if pos < chunk {
-			chunk = pos
-		}
-		pos -= chunk
-		head := make([]byte, chunk)
+	var buf []byte // the unread head of a line whose start lies before pos
+	for chunk := int64(tailChunk); pos > 0; chunk = min(chunk*2, maxTailChunk) {
+		n := min(chunk, pos)
+		pos -= n
+		head := make([]byte, n, int(n)+len(buf))
 		if _, err := f.ReadAt(head, pos); err != nil {
-			return out, outTime, false, err
+			return snapshotRow{}, time.Time{}, false, err
 		}
 		buf = append(head, buf...)
-		scanned += int(chunk)
-
-		end := scanned
-		for end > 0 {
-			start := bytes.LastIndexByte(buf[:end], '\n') + 1
-			line := buf[start:end]
-			if len(bytes.TrimSpace(line)) > 0 && bytes.Contains(line, []byte(`"rate_limits"`)) {
+		for len(buf) > 0 {
+			start := bytes.LastIndexByte(buf, '\n') + 1
+			if start == 0 && pos > 0 {
+				break // incomplete until an earlier chunk supplies its start
+			}
+			line := buf[start:]
+			if bytes.Contains(line, []byte(`"rate_limits"`)) {
 				var row snapshotRow
-				if err := json.Unmarshal(line, &row); err == nil {
+				if json.Unmarshal(line, &row) == nil {
 					if ts, ok := row.valid(); ok {
 						return row, ts, true, nil
 					}
 				}
 			}
-			if start == 0 {
-				// The leading fragment is incomplete unless the buffer now
-				// reaches the file's first byte; either way the scan of the
-				// buffer stops here.
-				if pos == 0 && len(bytes.TrimSpace(buf[:end])) > 0 && bytes.Contains(buf[:end], []byte(`"rate_limits"`)) {
-					var row snapshotRow
-					if err := json.Unmarshal(buf[:end], &row); err == nil {
-						if ts, ok := row.valid(); ok {
-							return row, ts, true, nil
-						}
-					}
-				}
-				break
-			}
-			end = start - 1
+			buf = buf[:max(start-1, 0)]
 		}
-		scanned = end
 	}
-	return out, outTime, false, nil
+	return snapshotRow{}, time.Time{}, false, nil
+}
+
+type sessionFile struct {
+	path    string
+	modTime time.Time
 }
 
 // sessionFiles lists the session logs newest-mtime first.
-func sessionFiles(root string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
+func sessionFiles(root string) []sessionFile {
+	var files []sessionFile
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".jsonl" {
 			return nil // unreadable subtrees are skipped, not fatal
 		}
-		if d.IsDir() || filepath.Ext(path) != ".jsonl" {
-			return nil
+		if info, err := d.Info(); err == nil {
+			files = append(files, sessionFile{path, info.ModTime()})
 		}
-		files = append(files, path)
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(files, func(i, j int) bool {
-		fi, fiErr := os.Stat(files[i])
-		fj, fjErr := os.Stat(files[j])
-		switch {
-		case fiErr != nil || fjErr != nil:
-			return false
-		default:
-			return fj.ModTime().After(fi.ModTime())
-		}
-	})
-	return files, nil
+	sort.Slice(files, func(i, j int) bool { return files[i].modTime.After(files[j].modTime) })
+	return files
 }
 
 func (c *snapshotCollector) sessionRoot() string {
@@ -179,18 +154,14 @@ func (c *snapshotCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 		return ProviderReport{}, err
 	}
 	rep := ProviderReport{ID: "codex", Name: "Codex", UpdatedAt: c.env.now(), State: StateNoData, Snapshot: true}
-	files, err := sessionFiles(c.sessionRoot())
-	if err != nil || len(files) == 0 {
-		return rep, nil
-	}
 	var best snapshotRow
 	var bestTime time.Time
 	found := false
-	for _, path := range files {
-		if info, statErr := os.Stat(path); statErr == nil && found && info.ModTime().Before(bestTime) {
-			continue // this file cannot hold a newer event than the best one
+	for _, file := range sessionFiles(c.sessionRoot()) {
+		if found && file.modTime.Before(bestTime) {
+			break // no file from here on can hold a newer event
 		}
-		row, ts, ok, err := lastSnapshot(path)
+		row, ts, ok, err := lastSnapshot(file.path)
 		if err != nil || !ok {
 			continue
 		}
@@ -225,6 +196,10 @@ func normalizeSnapshotWindows(row snapshotRow) []Window {
 		w := Window{Key: slot.key, HasPercent: true, WindowMinutes: slot.raw.WindowMinutes}
 		w.UsedPercent = math.Max(0, math.Min(100, *slot.raw.UsedPercent))
 		w.Label, w.ShortLabel = LabelForMinutes(slot.raw.WindowMinutes)
+		if w.WindowMinutes > 0 {
+			// Plans differ in which window fills which slot.
+			w.Identity = quotaIdentity(w.WindowMinutes)
+		}
 		if w.Label == "" {
 			w.Label = strings.ToUpper(slot.key[:1]) + slot.key[1:]
 		}

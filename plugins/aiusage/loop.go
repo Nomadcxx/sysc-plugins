@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,7 +29,6 @@ type Config struct {
 	Refresh       time.Duration
 	Warn          int
 	Crit          int
-	HostMinor     int // negotiated at handshake; views consume it
 	AlertsEnabled bool
 
 	// Alert surface: per-provider warn overrides ("provider:percent" CSV),
@@ -50,7 +50,7 @@ const historyCap = 2000
 // shells reload far more often than quotas move.
 const crossInstanceGuard = 150 * time.Second
 
-// Loop owns the collectors, the serial fetch rounds, the per-collector
+// Loop owns the collectors, the fetch rounds, the per-collector
 // schedule (floors and backoff), the warm-start cache, and the usage
 // history. One round runs at a time; the service loop in main.go drives it.
 type Loop struct {
@@ -136,10 +136,30 @@ func (l *Loop) rebuild(reg Registry) {
 }
 
 // Reconfigure applies changed settings: tracking, keys, thresholds, refresh.
-// The caller follows it with a forced round.
+// Only what the change affects comes due: a provider whose key changed is
+// fetched on the next round, and a shorter interval pulls due times in.
 func (l *Loop) Reconfigure(reg Registry, cfg Config) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	latest := l.env.now().Add(cfg.Refresh)
+	for id, due := range l.nextDue {
+		if due.After(latest) {
+			l.nextDue[id] = latest
+		}
+	}
+	for id, tracked := range cfg.Track {
+		if tracked && !l.cfg.Track[id] {
+			delete(l.nextDue, id) // just switched on: show it now
+			delete(l.failures, id)
+		}
+	}
+	for id, key := range cfg.Keys {
+		if key != l.cfg.Keys[id] {
+			delete(l.nextDue, id)
+			delete(l.floorUntil, id)
+			delete(l.failures, id)
+		}
+	}
 	l.cfg = cfg
 	if cfg.Keys != nil {
 		l.env.Keys = cfg.Keys
@@ -171,6 +191,9 @@ func (l *Loop) loadCache() Report {
 	// snapshot source is judged against the window it describes, so the
 	// decision is per provider rather than one blanket age.
 	now := l.env.now()
+	r.Providers = slices.DeleteFunc(r.Providers, func(p ProviderReport) bool {
+		return !l.cfg.Track[p.ID] // tracking was turned off since the capture
+	})
 	for i := range r.Providers {
 		p := &r.Providers[i]
 		if p.UpdatedAt.IsZero() {
@@ -221,16 +244,6 @@ func (l *Loop) floorOf(id string) time.Duration {
 	return 0
 }
 
-// SetLoading flags the published snapshot while a round runs, so the
-// refresh button can read as busy.
-func (l *Loop) SetLoading(v bool) Report {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.last.Loading = v
-	l.storeSnapshotLocked()
-	return l.last
-}
-
 // Force queues a per-provider forced fetch on the next round.
 func (l *Loop) Force(providerID string) {
 	l.mu.Lock()
@@ -252,102 +265,120 @@ func (l *Loop) storeSnapshotLocked() {
 	l.snapshot.Store(&snapshot)
 }
 
-// Round fetches every tracked provider once, serially, in sorted order.
-// force overrides ordinary cadence and retry backoff, but never a collector's
-// hard request floor or the cross-instance cache guard.
+// Round fetches every due provider, concurrently so one slow endpoint cannot
+// hold up the rest, and settles the results in sorted order. force overrides
+// ordinary cadence and retry backoff, but never a collector's hard request
+// floor or the cross-instance cache guard.
 func (l *Loop) Round(ctx context.Context, force bool) Report {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.env.now()
-	var providers []ProviderReport
-	appendLatest := func(id string) {
-		if p, ok := l.latest[id]; ok {
-			providers = append(providers, p)
-		} else if p, ok := l.lastGood[id]; ok {
-			providers = append(providers, p)
-		}
-	}
+	var due []string
 	for _, id := range l.order {
-		col := l.collectors[id]
-		if col == nil {
+		wanted := force || !now.Before(l.nextDue[id])
+		if !wanted {
 			continue
-		}
-		floor := time.Duration(0)
-		if f, ok := col.(Floored); ok {
-			floor = f.Floor()
 		}
 		if now.Before(l.floorUntil[id]) {
 			if p, ok := l.latest[id]; ok {
 				p.DeferredUntil = l.floorUntil[id]
 				l.latest[id] = p
-				providers = append(providers, p)
-			} else {
-				appendLatest(id)
 			}
 			continue
 		}
-		if !force && now.Before(l.nextDue[id]) {
-			appendLatest(id)
-			continue
+		due = append(due, id)
+	}
+
+	type result struct {
+		rep ProviderReport
+		err error
+	}
+	results := make([]result, len(due))
+	var wg sync.WaitGroup
+	for i, id := range due {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i].rep, results[i].err = l.collectors[id].Fetch(ctx)
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		// Shutdown cut the requests short. Their errors say nothing about the
+		// providers, so neither the report nor the cache may keep them.
+		return l.last
+	}
+
+	var recorded []ProviderReport
+	for i, id := range due {
+		previous := l.latest[id]
+		rep := l.settle(id, results[i].rep, results[i].err, now)
+		// A local snapshot is re-read every round but only moves when its tool
+		// runs: recording it again would flatten the trend.
+		if !rep.Snapshot || !rep.UpdatedAt.Equal(previous.UpdatedAt) {
+			recorded = append(recorded, rep)
 		}
-		rep, err := col.Fetch(ctx)
-		scrubProvider(&rep)
-		rep.DeferredUntil = time.Time{}
-		switch {
-		case isSetup(err):
-			// The instruction is the whole point of the card: never retain.
-			// The scrub runs here too — the error text is provider-derived.
-			rep.State = StateNeedsSetup
-			rep.Err = Scrub(err.Error())
-			l.nextDue[id] = now.Add(l.cfg.Refresh)
-			l.latest[id] = rep
-			providers = append(providers, rep)
-		case err != nil:
-			rep.State = StateFault
-			rep.Err = Scrub(err.Error())
-			l.floorUntil[id] = now.Add(floor)
-			l.failures[id]++
-			l.nextDue[id] = now.Add(l.backoffWait(id, floor))
-			// Last good carries forward — but only a snapshot that was
-			// itself error-free and non-empty counts as "good".
-			if lg, ok := l.lastGood[id]; ok && lg.State == StateFresh && (len(lg.Windows) > 0 || lg.Credits != nil) {
-				lg.Stale = true
-				l.latest[id] = lg
-				providers = append(providers, lg)
-			} else {
-				l.latest[id] = rep
-				providers = append(providers, rep)
-			}
-		default:
-			if rep.State == 0 {
-				if len(rep.Windows) > 0 || rep.Credits != nil {
-					rep.State = StateFresh
-				} else {
-					rep.State = StateNoData
-				}
-			}
-			// A wallet is a complete report without windows, so a balance
-			// alone survives; a truly empty Fresh is still No Data.
-			if rep.State == StateFresh && len(rep.Windows) == 0 && rep.Credits == nil {
-				rep.State = StateNoData
-			}
-			l.failures[id] = 0
-			l.nextDue[id] = now.Add(maxDuration(l.cfg.Refresh, floor))
-			l.floorUntil[id] = now.Add(floor)
-			if rep.State == StateFresh && (len(rep.Windows) > 0 || rep.Credits != nil) {
-				l.lastGood[id] = rep
-			}
-			l.latest[id] = rep
-			providers = append(providers, rep)
+	}
+	var providers []ProviderReport
+	for _, id := range l.order {
+		if p, ok := l.latest[id]; ok {
+			providers = append(providers, p)
 		}
 	}
 	report := Report{Providers: providers, CapturedAt: now}
 	l.writeCache(report)
-	l.appendHistory(report)
+	l.appendHistory(Report{Providers: recorded, CapturedAt: now})
 	l.reloadHistory()
 	l.last = report
 	l.storeSnapshotLocked()
 	return report
+}
+
+// settle files one fetch result: it schedules the next fetch and stores, as
+// the provider's latest report, what the views should show for it.
+func (l *Loop) settle(id string, rep ProviderReport, err error, now time.Time) ProviderReport {
+	floor := l.floorOf(id)
+	if rep.ID == "" {
+		rep.ID = id
+	}
+	if err != nil && rep.Err == "" {
+		// The collector's own message is written for the user; the bare error
+		// is only the fallback.
+		rep.Err = err.Error()
+	}
+	scrubProvider(&rep)
+	rep.DeferredUntil = time.Time{}
+	switch {
+	case isSetup(err):
+		// The instruction is the whole point of the card: never retain.
+		rep.State = StateNeedsSetup
+		l.nextDue[id] = now.Add(l.cfg.Refresh)
+	case err != nil:
+		rep.State = StateFault
+		l.floorUntil[id] = now.Add(floor)
+		l.failures[id]++
+		l.nextDue[id] = now.Add(l.backoffWait(id, floor))
+		// The last good reading carries forward with the reason it is old.
+		if lg, ok := l.lastGood[id]; ok {
+			lg.Stale = true
+			lg.Err = rep.Err
+			rep = lg
+		}
+	default:
+		// A wallet is a complete report without windows, so a balance alone
+		// survives; a truly empty Fresh is No Data.
+		if rep.State == StateFresh && len(rep.Windows) == 0 && rep.Credits == nil {
+			rep.State = StateNoData
+		}
+		l.failures[id] = 0
+		l.nextDue[id] = now.Add(maxDuration(l.cfg.Refresh, floor))
+		l.floorUntil[id] = now.Add(floor)
+		if rep.State == StateFresh {
+			l.lastGood[id] = rep
+		}
+	}
+	l.latest[id] = rep
+	return rep
 }
 
 func isSetup(err error) bool {
@@ -491,6 +522,9 @@ func (l *Loop) trimHistory() {
 // Malformed lines drop individually instead of aborting the export.
 func (l *Loop) ExportCSV(dir string) (string, error) {
 	raw, err := os.ReadFile(l.historyPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("no usage history has been recorded yet")
+	}
 	if err != nil {
 		return "", err
 	}

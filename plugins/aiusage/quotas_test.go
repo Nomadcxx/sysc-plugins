@@ -197,8 +197,8 @@ func TestDeepSeekBalance(t *testing.T) {
 
 	body = `{"is_available":false,"balance_infos":[{"currency":"USD","total_balance":0}]}`
 	rep, _ = c.Fetch(t.Context())
-	if rep.Account != "USD · balance unavailable for API calls" {
-		t.Errorf("account = %q", rep.Account)
+	if rep.Plan != "Balance too low for API calls" {
+		t.Errorf("plan = %q", rep.Plan)
 	}
 
 	body = `{"is_available":true,"balance_infos":[]}`
@@ -401,12 +401,12 @@ func TestAlibabaRejectsUnsuccessfulOrMisplacedQuota(t *testing.T) {
 func TestAlibabaStaleCookie(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"successResponse":{"code":"ConsoleNeedLogin"}}}`))
+		_, _ = w.Write([]byte(`{"successResponse":true,"data":{"success":false,"errorCode":"BailianGateway.Login.NotLogined"}}`))
 	}))
 	defer srv.Close()
 	c := &alibabaCollector{env: directEnv(t.TempDir(), nil, map[string]string{"alibaba": "expired"}), base: srv.URL}
 	rep, err := c.Fetch(t.Context())
-	if err == nil || rep.State != StateFault || rep.Err != "the console returned no token-plan quota (is the cookie still valid?)" {
+	if err == nil || rep.State != StateFault || rep.Err != "Alibaba console session expired. Sign in again and update the cookie." {
 		t.Errorf("%+v %v", rep, err)
 	}
 	c.env = directEnv(t.TempDir(), func(string) string { return "" }, nil)

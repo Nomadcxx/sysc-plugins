@@ -2,13 +2,15 @@ package aiusage
 
 import (
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Nomadcxx/sysc-plugins/internal/barwidth"
 	v1 "github.com/Nomadcxx/sysc-shell/plugin/v1"
@@ -18,12 +20,19 @@ const (
 	panelPaneHeight           = 406
 	panelContentInset         = 22 // retain the shell panel/card inset without the settings wrapper
 	panelContentChrome        = 2 * panelContentInset
-	panelHeaderHeight         = 28
+	panelHeaderHeight         = 32
 	settingsPanelHeaderHeight = 36
-	providerRowHeight         = 42
-	fleetRollupHeight         = 60
-	providerListGap           = 2
-	providerDividerHeight     = 1
+	listWidth                 = 290
+	detailWidth               = 412
+	providerRowHeight         = 54
+	fleetSummaryHeight        = 20
+	providerListGap           = 4
+	// scrollGutter keeps content clear of the scrollbar, which the host paints
+	// over a list's right edge.
+	scrollGutter  = 8
+	noticePadding = 12
+	// noticeColumns is how many caption characters a notice line holds.
+	noticeColumns = 58
 )
 
 // View builders turn a Report snapshot into plugin/v1 view trees. They are
@@ -57,58 +66,44 @@ func DefaultInstance() Instance {
 // selectProvider resolves the capsule's provider: a pinned id or the
 // severity-ranked auto pick. A pinned vendor with no live read returns nil —
 // the capsule goes empty rather than holding a number nothing is refreshing.
-func selectProvider(r Report, vendor string, warn, crit int) *ProviderReport {
+func selectProvider(r Report, vendor string, cfg Config, now time.Time) *ProviderReport {
+	if vendor == "" || vendor == "auto" {
+		vendor = ShownProvider(r, "", cfg, now)
+	}
 	for i := range r.Providers {
 		if r.Providers[i].ID == vendor {
 			return &r.Providers[i]
 		}
 	}
-	if vendor != "" && vendor != "auto" {
-		return nil
-	}
-	type ranked struct {
-		idx int
-		sev int
-		pct float64
-		id  string
-	}
-	var order []ranked
-	for i := range r.Providers {
-		p := &r.Providers[i]
-		h := Headline(p.Windows)
-		sev, pct := 0, -1.0
-		if h != nil && h.HasPercent {
-			sev = Severity(h.UsedPercent, warn, crit)
-			pct = h.UsedPercent
-		}
-		order = append(order, ranked{i, sev, pct, p.ID})
-	}
-	sort.SliceStable(order, func(a, b int) bool {
-		if order[a].sev != order[b].sev {
-			return order[a].sev > order[b].sev
-		}
-		if order[a].pct != order[b].pct {
-			return order[a].pct > order[b].pct
-		}
-		return order[a].id < order[b].id
-	})
-	if len(order) == 0 {
-		return nil
-	}
-	return &r.Providers[order[0].idx]
+	return nil
 }
 
-// severityTone maps the alert ladder onto the wire's tone vocabulary:
-// calm text, warm accent at warn, error at critical and depleted.
-func severityTone(pct float64, hasPercent bool, cfg Config) v1.Tone {
-	if !hasPercent {
+// ShownProvider is the provider the detail pane shows: the selected one while
+// it is tracked, otherwise the first row, so the pane is never empty while
+// rows exist. Empty means there are no rows.
+func ShownProvider(r Report, selected string, cfg Config, now time.Time) string {
+	if slices.ContainsFunc(r.Providers, func(p ProviderReport) bool { return p.ID == selected }) {
+		return selected
+	}
+	rows := slices.Clone(r.Providers)
+	sortProviderRows(rows, cfg, now)
+	if len(rows) == 0 {
+		return ""
+	}
+	return rows[0].ID
+}
+
+// severityTone maps the alert ladder onto the wire's tone vocabulary: calm
+// text, warning at warn, error at critical and depleted.
+func severityTone(w Window, cfg Config, now time.Time) v1.Tone {
+	if !w.HasPercent || w.rolledOver(now) {
 		return v1.ToneSubtle
 	}
-	switch Severity(pct, cfg.Warn, cfg.Crit) {
+	switch Severity(w.UsedPercent, cfg.Warn, cfg.Crit) {
 	case 3, 2:
 		return v1.ToneError
 	case 1:
-		return v1.ToneAccent
+		return v1.ToneWarning
 	default:
 		return v1.ToneNormal
 	}
@@ -117,134 +112,92 @@ func severityTone(pct float64, hasPercent bool, cfg Config) v1.Tone {
 // BarTree builds the bar pill. Fixed slots keep the node count identical
 // across states; missing data renders as "--", a dimmed gauge, and muted
 // tones instead of vanishing nodes.
-func BarTree(r Report, inst Instance, cfg Config, hostMinor int, now time.Time) *v1.Node {
-	return BarTreeAtWidth(r, inst, cfg, hostMinor, now, barwidth.StandardWidth)
+func BarTree(r Report, inst Instance, cfg Config, now time.Time) *v1.Node {
+	return BarTreeAtWidth(r, inst, cfg, now, barwidth.StandardWidth)
 }
 
 // BarTreeAtWidth keeps the launch affordance in side bars and moves the
 // configured usage details to the tooltip and panel.
-func BarTreeAtWidth(r Report, inst Instance, cfg Config, hostMinor int, now time.Time, width int) *v1.Node {
-	p := selectProvider(r, inst.Vendor, cfg.Warn, cfg.Crit)
+func BarTreeAtWidth(r Report, inst Instance, cfg Config, now time.Time, width int) *v1.Node {
+	p := selectProvider(r, inst.Vendor, cfg, now)
 
-	tone := v1.ToneSubtle
-	pctText := "--"
-	value := 0.0
-	absent := true
-	countdown, pace := "", ""
-	name := ""
-	tooltip := "no readings yet"
-	staleCountdownTone := v1.ToneSubtle
-
+	tone, cdTone := v1.ToneSubtle, v1.ToneSubtle
+	pct, value, absent := "--", 0.0, true
+	countdown, pace, name := "", "", ""
+	wallet := false
+	tooltip := "No readings yet"
 	if p != nil {
 		name = p.Name
-		stale := p.staleFor(cfg, now)
-		if h := Headline(p.Windows); h != nil {
+		tooltip = p.Name + " · " + p.reading(now)
+		if p.staleFor(cfg, now) {
+			// The numbers are the point, with a caveat attached: it rides the
+			// tooltip and recolors the countdown, never adding a node.
+			tooltip += " · last read " + ago(now.Sub(p.UpdatedAt))
+			cdTone = v1.ToneWarning
+		}
+		if h := p.headline(now); h != nil {
 			if h.HasPercent {
-				pctText = fmt.Sprintf("%.0f%%", h.UsedPercent)
-				value = h.UsedPercent / 100
-				absent = false
-				tone = severityTone(h.UsedPercent, true, cfg)
+				pct, value, absent = formatPercent(h.UsedPercent), h.UsedPercent/100, false
+				tone = severityTone(*h, cfg, now)
 			}
 			countdown = FormatCountdown(h.ResetsAt, now)
-			if pacePts, ok := Pace(*h, now); ok {
-				if pacePts >= 0 {
-					pace = fmt.Sprintf("↑%d", pacePts)
-				} else {
-					pace = fmt.Sprintf("↓%d", -pacePts)
+			if points, ok := Pace(*h, now); ok {
+				pace = fmt.Sprintf("↑%d", points)
+				if points < 0 {
+					pace = fmt.Sprintf("↓%d", -points)
 				}
 			}
-			tooltip = fmt.Sprintf("%s · %s %v%%", p.Name, h.Label, h.UsedPercent)
-			if cd := FormatCountdown(h.ResetsAt, now); cd != "" {
-				tooltip += " · resets in " + cd
-			}
-			if stale {
-				// The numbers are the point, with a caveat attached — the
-				// caveat rides the tooltip and recolors the countdown slot;
-				// it never adds a node.
-				tooltip += " · stale, last read kept"
-				staleCountdownTone = v1.ToneAccent
-			}
-		} else if p.Err != "" {
-			tooltip = p.Err
+		} else if p.Credits != nil {
+			wallet, pct, tone = true, shortMoney(*p.Credits, p.Currency), v1.ToneNormal
 		}
 	}
 
-	row := &v1.Node{Kind: v1.KindRow, Gap: 6}
-	// The activate button is what opens the panel — the host owns no pill
-	// click, so the pill carries its own control.
+	glyph := &v1.Node{Kind: v1.KindIcon, Icon: "ai-usage"}
+	// One button holds the whole pill, so every part of it opens the panel.
 	button := &v1.Node{
-		Kind: v1.KindButton, ID: "open", Icon: "ai-usage",
+		Kind: v1.KindButton, ID: "open", Gap: 6,
 		Name: "Open AI usage", Role: "button", Tooltip: tooltip,
 		Events: []v1.EventKind{v1.EventActivate},
 	}
+	pill := &v1.Node{Kind: v1.KindRow, Children: []*v1.Node{button}}
 	if barwidth.Compact(width) {
-		return &v1.Node{Kind: v1.KindRow, Children: []*v1.Node{button}}
+		button.Children = []*v1.Node{glyph}
+		return pill
+	}
+	var parts []*v1.Node
+	switch {
+	case inst.Visualization == "none" || wallet: // a balance has no full mark
+	case inst.Visualization == "meter":
+		parts = append(parts, &v1.Node{Kind: v1.KindProgress, Key: "pill", Animate: true,
+			Value: value, Height: 5, Width: 60, Tone: tone})
+	default:
+		parts = append(parts, &v1.Node{Kind: v1.KindGauge, Key: "pill", Animate: true, Width: 22, Height: 22,
+			Value: value, ValueText: strings.TrimSuffix(pct, "%"), Absent: absent, Tone: tone})
 	}
 	if inst.ShowGlyph && inst.GlyphPosition == "after" {
-		row.Children = append(row.Children, gaugeOrMeter(inst, value, absent, pctText, tone, cfg, hostMinor)...)
-		row.Children = append(row.Children, button)
-	} else {
-		row.Children = append(row.Children, button)
-		row.Children = append(row.Children, gaugeOrMeter(inst, value, absent, pctText, tone, cfg, hostMinor)...)
+		parts = append(parts, glyph)
+	} else if inst.ShowGlyph {
+		parts = append([]*v1.Node{glyph}, parts...)
 	}
 	if inst.ShowName {
-		row.Children = append(row.Children, &v1.Node{Kind: v1.KindText, Text: name, Tone: tone})
+		parts = append(parts, &v1.Node{Kind: v1.KindText, Text: name, Tone: tone})
 	}
-	if inst.ShowValue && inst.Visualization != "radial" {
+	if inst.ShowValue && (wallet || inst.Visualization != "radial") {
 		// The radial dial carries its own center label; a separate percent
-		// beside it would say the same thing twice.
-		row.Children = append(row.Children, &v1.Node{Kind: v1.KindText, Text: pctText, Tabular: true, Tone: tone})
+		// beside it would say the same thing twice. A balance has no dial.
+		parts = append(parts, &v1.Node{Kind: v1.KindText, Text: pct, Tabular: true, Tone: tone})
 	}
 	if inst.Extras == "countdown" || inst.Extras == "both" {
-		cdTone := v1.ToneSubtle
-		if staleCountdownTone == v1.ToneAccent {
-			cdTone = v1.ToneAccent
-		}
-		row.Children = append(row.Children, &v1.Node{Kind: v1.KindText, Text: countdown, Tabular: true, Tone: cdTone})
+		parts = append(parts, &v1.Node{Kind: v1.KindText, Text: countdown, Tabular: true, Tone: cdTone})
 	}
 	if inst.Extras == "pace" || inst.Extras == "both" {
-		row.Children = append(row.Children, &v1.Node{Kind: v1.KindText, Text: pace, Tone: v1.ToneSubtle})
+		parts = append(parts, &v1.Node{Kind: v1.KindText, Text: pace, Tone: v1.ToneSubtle})
 	}
-
-	// The bar root must be a row (the host converter requires it), so the
-	// quota-over-elapsed stack is panel-only; the pill is the row itself.
-	return row
-}
-
-// gaugeOrMeter is the visualization slot: a radial gauge on minor-3-plus
-// hosts (absent reserves the box with no reading), a meter below that, or
-// nothing when the visualization is "none". Gauges animate on value change
-// from minor six.
-func gaugeOrMeter(inst Instance, value float64, absent bool, pctText string, tone v1.Tone, cfg Config, hostMinor int) []*v1.Node {
-	if inst.Visualization == "none" {
-		return nil
+	if len(parts) == 0 {
+		parts = append(parts, glyph) // every part switched off still needs a way in
 	}
-	if inst.Visualization == "radial" && hostMinor >= 3 {
-		g := &v1.Node{
-			Kind: v1.KindGauge, Width: 22, Height: 22,
-			Value: value, ValueText: strings.TrimSuffix(pctText, "%"),
-			Absent: absent, Tone: tone,
-		}
-		if hostMinor >= 6 {
-			g.Animate = true
-			g.Key = "pill"
-		}
-		if absent {
-			g.Value = 0
-		}
-		return []*v1.Node{g}
-	}
-	// Meter fallback: the percent text carries "--" when there is no reading.
-	pct := value
-	if absent {
-		pct = 0
-	}
-	m := &v1.Node{Kind: v1.KindProgress, Value: pct, Height: 5, MaxWidth: 60, Tone: tone}
-	if hostMinor >= 6 {
-		m.Animate = true
-		m.Key = "pill"
-	}
-	return []*v1.Node{m}
+	button.Children = parts
+	return pill
 }
 
 // monogram is the provider identity disc: a circle with the id's first
@@ -302,63 +255,54 @@ func providerIcon(id string) *v1.Node {
 	return monogram(id)
 }
 
-// fleetRollup summarizes the tracked fleet the way AIOC's header does:
-// average load across timed quota windows (balance and informational
-// placeholders are excluded so they cannot dilute the average), the peak
-// provider as a jump link, and the at-risk count.
-func fleetRollup(r Report, cfg Config, now time.Time) *v1.Node {
-	var total float64
-	timed := 0
-	atRisk := 0
-	var peak *ProviderReport
-	peakPct := -1.0
-	for i := range r.Providers {
-		p := &r.Providers[i]
-		if p.State != StateFresh || p.Stale {
-			continue
-		}
-		h := Headline(p.Windows)
-		if h == nil || !h.HasPercent || h.WindowMinutes <= 0 {
-			continue
-		}
-		total += h.UsedPercent
-		timed++
-		if h.UsedPercent >= float64(cfg.Warn) {
-			atRisk++
-		}
-		if peak == nil || h.UsedPercent > peakPct {
-			peak, peakPct = p, h.UsedPercent
-		}
-	}
-	if timed == 0 {
+// fleetSummary is the list's one-line answer to "is anything wrong": how many
+// providers are near a limit and how many could not be read.
+func fleetSummary(r Report, cfg Config, now time.Time) *v1.Node {
+	if len(r.Providers) == 0 {
 		return nil
 	}
-	// Height includes padding: fleetRollupHeight leaves 44px for the average and risk count
-	// stacked in the left column, plus the row's 2×8 inset.
-	row := &v1.Node{Kind: v1.KindRow, Gap: 6, Padding: 8, Height: fleetRollupHeight, Key: "fleet-rollup"}
-	row.Children = append(row.Children,
-		&v1.Node{Kind: v1.KindColumn, Width: 82, Padding: 5, Gap: 2, Children: []*v1.Node{
-			{Kind: v1.KindText, Text: fmt.Sprintf("Avg %v%%", math.Round(total/float64(timed))), Bold: true},
-			{Kind: v1.KindText, Text: fmt.Sprintf("%d at risk", atRisk), Tone: v1.ToneSubtle, Size: "caption"},
-		}})
-	if peak != nil {
-		row.Children = append(row.Children, &v1.Node{
-			Kind: v1.KindButton, ID: "peak:" + peak.ID,
-			Text: fmt.Sprintf("Peak %s %v%%", peak.Name, peakPct),
-			Name: "Jump to " + peak.Name + ", the most loaded provider", Role: "button",
-			Width:  136,
-			Events: []v1.EventKind{v1.EventActivate}})
+	near, failing, read := 0, 0, 0
+	for _, p := range r.Providers {
+		if p.State == StateNeedsSetup || p.State == StateFault || p.Stale && p.Err != "" {
+			failing++
+			continue
+		}
+		if h := p.headline(now); h != nil && h.HasPercent && !h.rolledOver(now) {
+			read++
+			if h.UsedPercent >= float64(cfg.Warn) {
+				near++
+			}
+		}
 	}
-	return row
+	var parts []string
+	tone := v1.ToneSubtle
+	if near > 0 {
+		parts = append(parts, fmt.Sprintf("%d near limit", near))
+		tone = v1.ToneWarning
+	} else if read > 0 {
+		parts = append(parts, "All within limits")
+	}
+	if failing > 0 {
+		verb := "need"
+		if failing == 1 {
+			verb = "needs"
+		}
+		parts = append(parts, fmt.Sprintf("%d %s attention", failing, verb))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "No quota readings yet")
+	}
+	return &v1.Node{Kind: v1.KindColumn, Key: "fleet-summary", Height: fleetSummaryHeight, Children: []*v1.Node{
+		caption(strings.Join(parts, " · "), tone),
+	}}
 }
 
 // PanelTree builds the master/detail panel: provider rows on the left,
 // the selected provider's detail on the right. The panel root must be a
 // column (the host converter refuses a row root), so the side-by-side
 // master/detail row is its single child.
-func PanelTree(r Report, selected string, hist []float64, cfg Config, hostMinor int, now time.Time) *v1.Node {
-	return PanelTreeAtSurfaceHeight(r, selected, hist, cfg, hostMinor, now,
-		PanelPreferredSurfaceHeight(r, cfg, hostMinor, now))
+func PanelTree(r Report, selected string, hist []float64, cfg Config, now time.Time) *v1.Node {
+	return PanelTreeAtSurfaceHeight(r, selected, hist, cfg, now, PanelPreferredSurfaceHeight(r, cfg, now))
 }
 
 // SettingsPanelTree is the plugin-owned header above the shell's validated
@@ -367,15 +311,17 @@ func SettingsPanelTree() *v1.Node {
 	return &v1.Node{Kind: v1.KindColumn, Children: []*v1.Node{{
 		Kind: v1.KindColumn, Fill: "card", Shape: "card", Padding: 12, Gap: 8,
 		Children: []*v1.Node{
-			{Kind: v1.KindRow, Gap: 8, Height: settingsPanelHeaderHeight, Children: []*v1.Node{
-				{Kind: v1.KindButton, ID: "back", Icon: "chevron_left",
-					Name: "Back to AI Usage", Role: "button", Tooltip: "Return to AI Usage",
-					Events: []v1.EventKind{v1.EventActivate}},
-				{Kind: v1.KindIcon, Icon: "settings"},
-				{Kind: v1.KindColumn, Width: 180, Children: []*v1.Node{
-					{Kind: v1.KindText, Text: "AI Usage Settings", Bold: true, Size: "title"},
+			{Kind: v1.KindRow, Gap: 8, Height: settingsPanelHeaderHeight, PinEnd: true, Children: []*v1.Node{
+				{Kind: v1.KindRow, Gap: 8, Children: []*v1.Node{
+					{Kind: v1.KindButton, ID: "back", Icon: "chevron_left",
+						Name: "Back to AI Usage", Role: "button", Tooltip: "Return to AI Usage",
+						Events: []v1.EventKind{v1.EventActivate}},
+					{Kind: v1.KindIcon, Icon: "settings"},
+					{Kind: v1.KindColumn, Width: 180, Children: []*v1.Node{
+						{Kind: v1.KindText, Text: "AI Usage Settings", Bold: true, Size: "title"},
+					}},
 				}},
-				{Kind: v1.KindButton, ID: "close", Text: "Close",
+				{Kind: v1.KindButton, ID: "close", Text: "Close", Fill: "chip",
 					Width: 72, Height: 32, Padding: 8,
 					Name: "Close AI Usage settings", Role: "button", Tooltip: "Close settings popup",
 					Events: []v1.EventKind{v1.EventActivate}},
@@ -385,177 +331,143 @@ func SettingsPanelTree() *v1.Node {
 	}}}
 }
 
-// PanelPreferredHeight is the pane viewport needed to show the header, rollup,
-// separators, and every provider row, while retaining the manifest viewport
-// as a minimum.
-func PanelPreferredHeight(r Report, cfg Config, hostMinor int, now time.Time) int {
-	height, children := panelHeaderHeight, 1
-	if fleetRollup(r, cfg, now) != nil {
-		height += fleetRollupHeight
-		children++
+// PanelPreferredSurfaceHeight is the surface needed to show the header, the
+// summary and every provider row, with the manifest viewport as a minimum.
+func PanelPreferredSurfaceHeight(r Report, cfg Config, now time.Time) int {
+	height := panelHeaderHeight
+	if fleetSummary(r, cfg, now) != nil {
+		height += providerListGap + fleetSummaryHeight
 	}
-	for i := range r.Providers {
-		if i > 0 && hostMinor >= 4 {
-			height += providerDividerHeight
-			children++
-		}
-		height += providerRowHeight
-		children++
-	}
-	height += max(children-1, 0) * providerListGap
-	return max(panelPaneHeight, height)
-}
-
-// PanelPreferredSurfaceHeight includes the panel inset around plugin content.
-func PanelPreferredSurfaceHeight(r Report, cfg Config, hostMinor int, now time.Time) int {
-	return PanelPreferredHeight(r, cfg, hostMinor, now) + panelContentChrome
+	height += len(r.Providers) * (providerListGap + providerRowHeight)
+	return max(panelPaneHeight, height) + panelContentChrome
 }
 
 // PanelTreeAtSurfaceHeight builds the panel for the surface height fitted by
 // the host. If the output allows less than the preferred height, both panes
 // keep their scroll behavior within that viewport.
-func PanelTreeAtSurfaceHeight(r Report, selected string, hist []float64, cfg Config, hostMinor int, now time.Time, surfaceHeight int) *v1.Node {
-	paneHeight := surfaceHeight - panelContentChrome
-	if paneHeight <= 0 {
-		paneHeight = 1
-	}
-	// Column root (panel rule). Its inset preserves the shell's panel/card
-	// breathing room without making the usage view part of a scroll wrapper.
-	// Both panes are fixed-height scrolls; a scroll clips only with a height.
+func PanelTreeAtSurfaceHeight(r Report, selected string, hist []float64, cfg Config, now time.Time, surfaceHeight int) *v1.Node {
+	paneHeight := max(surfaceHeight-panelContentChrome, 1)
 	refreshLabel := "Refresh"
 	if r.Loading {
 		refreshLabel = "Refreshing…"
 	}
-	list := &v1.Node{Kind: v1.KindList, Width: 290, Height: paneHeight, Gap: providerListGap, Children: []*v1.Node{}}
-	list.Children = append(list.Children,
-		&v1.Node{Kind: v1.KindRow, Gap: 6, Height: panelHeaderHeight, Children: []*v1.Node{
-			{Kind: v1.KindIcon, Icon: "ai-usage"},
-			{Kind: v1.KindColumn, Width: 96, Padding: 6, Children: []*v1.Node{
+	refresh := actionButton("refresh", refreshLabel, "Refresh all providers", 108)
+	refresh.Disabled = r.Loading
+	refresh.Tooltip = "Check every provider now. One that limits how often it can be asked waits its turn."
+	rows := []*v1.Node{
+		{Kind: v1.KindRow, Gap: 8, Height: panelHeaderHeight, PinEnd: true, Children: []*v1.Node{
+			{Kind: v1.KindRow, Gap: 8, Children: []*v1.Node{
+				{Kind: v1.KindIcon, Icon: "ai-usage"},
 				{Kind: v1.KindText, Text: "AI Usage", Bold: true, Size: "title"},
 			}},
-			&v1.Node{Kind: v1.KindButton, ID: "refresh", Text: refreshLabel,
-				Name: "Refresh all providers", Role: "button",
-				Disabled: r.Loading, Tooltip: "Refresh tracked providers now; providers inside a safe refresh window are deferred.",
-				Events: []v1.EventKind{v1.EventActivate}},
-			&v1.Node{Kind: v1.KindButton, ID: "settings", Icon: "settings",
-				Name: "AI Usage settings", Role: "button", Tooltip: "Provider and alert settings",
-				Events: []v1.EventKind{v1.EventActivate}},
-		}})
-	// The fleet rollup: average load across timed quota windows, the peak
-	// provider as a jump link, at-risk count, and the next reset anywhere.
-	if rollup := fleetRollup(r, cfg, now); rollup != nil {
-		list.Children = append(list.Children, rollup)
+			{Kind: v1.KindRow, Gap: 4, Children: []*v1.Node{
+				refresh,
+				{Kind: v1.KindButton, ID: "settings", Icon: "settings", Width: 32, Height: 28,
+					Name: "AI Usage settings", Role: "button", Tooltip: "Provider and alert settings",
+					Events: []v1.EventKind{v1.EventActivate}},
+			}},
+		}},
+	}
+	if summary := fleetSummary(r, cfg, now); summary != nil {
+		rows = append(rows, summary)
 	}
 
-	providers := make([]ProviderReport, len(r.Providers))
-	copy(providers, r.Providers)
-	sortProviderRows(providers, cfg)
-
-	for i, p := range providers {
-		if i > 0 && hostMinor >= 4 {
-			list.Children = append(list.Children, &v1.Node{Kind: v1.KindSeparator, Height: providerDividerHeight})
+	providers := slices.Clone(r.Providers)
+	sortProviderRows(providers, cfg, now)
+	shown := ShownProvider(r, selected, cfg, now)
+	var detail []*v1.Node
+	for _, p := range providers {
+		rows = append(rows, providerRow(p, p.ID == shown, cfg, now))
+		if p.ID == shown {
+			detail = detailPane(p, hist, cfg, now)
 		}
-		list.Children = append(list.Children, providerRow(p, selected == p.ID, cfg, hostMinor, now))
+	}
+	if shown == "" {
+		detail = emptyPane(r.Loading)
 	}
 
-	detail := &v1.Node{Kind: v1.KindList, Key: "provider-detail", Width: 412, Height: paneHeight, Gap: 10, Children: detailPane(r, providers, selected, hist, cfg, hostMinor, now).Children}
-
-	// Column root (panel rule) with the side-by-side master/detail row as
-	// its single child.
 	return &v1.Node{Kind: v1.KindColumn, Padding: panelContentInset, Children: []*v1.Node{
-		{Kind: v1.KindRow, Gap: 12, Children: []*v1.Node{list, detail}},
+		{Kind: v1.KindRow, Gap: 12, Children: []*v1.Node{
+			scrollPane("provider-list", listWidth, paneHeight, providerListGap, rows),
+			scrollPane("provider-detail", detailWidth, paneHeight, 10, detail),
+		}},
+	}}
+}
+
+// scrollPane is a list whose content stops short of its scrollbar. A list
+// stretches its children, so the fixed width lives on a column in a row.
+func scrollPane(key string, width, height, gap int, children []*v1.Node) *v1.Node {
+	return &v1.Node{Kind: v1.KindList, Width: width, Height: height, Children: []*v1.Node{
+		{Kind: v1.KindRow, Children: []*v1.Node{
+			{Kind: v1.KindColumn, Key: key, Width: width - scrollGutter, Gap: gap, Children: children},
+		}},
 	}}
 }
 
 // sortProviderRows orders the list severity-first, percent-second; setup and
 // no-data rows stay (their instruction is the point).
-func sortProviderRows(providers []ProviderReport, cfg Config) {
+func sortProviderRows(providers []ProviderReport, cfg Config, now time.Time) {
+	rank := func(p ProviderReport) (int, float64) {
+		h := p.headline(now)
+		if h == nil || !h.HasPercent || h.rolledOver(now) {
+			return 0, -1
+		}
+		return Severity(h.UsedPercent, cfg.Warn, cfg.Crit), h.UsedPercent
+	}
 	sort.SliceStable(providers, func(a, b int) bool {
-		pa, pb := &providers[a], &providers[b]
-		ha, hb := Headline(pa.Windows), Headline(pb.Windows)
-		sa, sb := 0, 0
-		var pca, pcb float64
-		if ha != nil && ha.HasPercent {
-			sa = Severity(ha.UsedPercent, cfg.Warn, cfg.Crit)
-			pca = ha.UsedPercent
-		}
-		if hb != nil && hb.HasPercent {
-			sb = Severity(hb.UsedPercent, cfg.Warn, cfg.Crit)
-			pcb = hb.UsedPercent
-		}
+		sa, pa := rank(providers[a])
+		sb, pb := rank(providers[b])
 		if sa != sb {
 			return sa > sb
 		}
-		if pca != pcb {
-			return pca > pcb
+		if pa != pb {
+			return pa > pb
 		}
-		return pa.ID < pb.ID
+		return providers[a].ID < providers[b].ID
 	})
 }
 
-func providerRow(p ProviderReport, selected bool, cfg Config, hostMinor int, now time.Time) *v1.Node {
-	fill := ""
-	if selected {
-		fill = "chip" // the selection tint
-	}
-	secondLine, tone := p.secondLine(cfg, now)
-	h := Headline(p.Windows)
-
-	pctText, pctTone := "--", v1.ToneSubtle
-	meterH, meterV := 5, 0.0
-	size := "caption"
-	if h != nil && h.HasPercent {
-		pctText = fmt.Sprintf("%.0f%%", h.UsedPercent)
-		pctTone = severityTone(h.UsedPercent, true, cfg)
-		meterV = h.UsedPercent / 100
-		switch Severity(h.UsedPercent, cfg.Warn, cfg.Crit) {
-		case 3, 2:
-			size, meterH = "title", 7
-		case 1:
-			size = "body"
+// providerRow is one whole-row button: identity and status lead, the reading
+// trails. A row with nothing to measure shows no meter, because an empty one
+// reads as zero used.
+func providerRow(p ProviderReport, selected bool, cfg Config, now time.Time) *v1.Node {
+	status, statusTone := p.status(cfg, now)
+	lead := &v1.Node{Kind: v1.KindRow, Gap: 10, Children: []*v1.Node{
+		providerIcon(p.ID),
+		{Kind: v1.KindColumn, Width: 156, Gap: 2, Children: []*v1.Node{
+			{Kind: v1.KindText, Text: p.Name, Bold: true},
+			caption(status, statusTone),
+		}},
+	}}
+	trail := &v1.Node{Kind: v1.KindColumn, Width: 64, Gap: 6}
+	h := p.headline(now)
+	switch {
+	case h != nil && h.HasPercent:
+		tone := severityTone(*h, cfg, now)
+		trail.Children = []*v1.Node{
+			atEnd(formatPercent(h.UsedPercent), tone),
+			{Kind: v1.KindProgress, Key: "row:" + p.ID, Animate: true, Value: h.UsedPercent / 100, Height: 4, Tone: tone},
 		}
+	case p.Credits != nil:
+		trail.Children = []*v1.Node{atEnd(shortMoney(*p.Credits, p.Currency), v1.ToneNormal)}
+	default:
+		trail.Children = []*v1.Node{atEnd("--", v1.ToneSubtle)}
 	}
 
 	row := &v1.Node{
-		Kind: v1.KindRow, Key: "provider-" + p.ID,
-		Fill: fill, Padding: 8, Gap: 4,
-		// Height includes padding: 42 is 26 of content — the monogram disc's
-		// square — plus the 2×8 the card insets.
-		Height: providerRowHeight,
+		Kind: v1.KindButton, ID: "sel:" + p.ID, Key: "provider-" + p.ID,
+		Name: "Show " + p.Name + ", " + p.reading(now), Role: "button",
+		Tooltip: p.tooltip(cfg, now), Events: []v1.EventKind{v1.EventActivate},
+		Fill: "card", Shape: "medium", Padding: 8, Height: providerRowHeight,
+		// The column is what makes the host keep the vertical inset: around a
+		// bare row, a fixed-height button drops it and the text rides the top.
+		Children: []*v1.Node{{Kind: v1.KindColumn, Children: []*v1.Node{
+			{Kind: v1.KindRow, Gap: 8, PinEnd: true, Children: []*v1.Node{lead, trail}},
+		}}},
 	}
-	// The selection tint gets a hairline accent rim on minor-5-plus hosts —
-	// the border AIOC draws around its active provider.
-	if selected && hostMinor >= 5 {
-		row.Stroke = 1
-		row.StrokeFill = "accent"
+	if selected {
+		row.Fill, row.Stroke, row.StrokeFill = "soft", 1, "accent"
 	}
-	// Every child carries a fixed width: the pane has 274px of content and
-	// these controls use 270px. The 120px name control fits "Command Code"
-	// at the real face; compact statuses stay in 56px while the tooltip
-	// carries full detail.
-	row.Children = append(row.Children, providerIcon(p.ID))
-	row.Children = append(row.Children, &v1.Node{
-		Kind: v1.KindButton, ID: "sel:" + p.ID, Text: p.Name,
-		Name: "Show " + p.Name, Role: "button", Width: 120,
-		Tooltip: rowTooltip(p, cfg, now),
-		Events:  []v1.EventKind{v1.EventActivate},
-	})
-	// ponytail: the status lane holds up to eight bytes under the host's
-	// current text metric; complete state and error text stays in the tooltip
-	// and detail pane. Wider master-list space can remove this ceiling later.
-	row.Children = append(row.Children, &v1.Node{
-		Kind: v1.KindColumn, Gap: 2, Width: 56, Children: []*v1.Node{
-			{Kind: v1.KindText, Text: secondLine, Tone: tone, Size: "caption"},
-		},
-	})
-	pin := &v1.Node{
-		Kind: v1.KindColumn, Gap: 2, PinEnd: true, Width: 56,
-		Children: []*v1.Node{
-			{Kind: v1.KindText, Text: pctText, Tabular: true, Tone: pctTone, Bold: size == "title", Size: size, Width: 56},
-			{Kind: v1.KindProgress, Value: meterV, Height: meterH, Width: 56},
-		},
-	}
-	row.Children = append(row.Children, pin)
 	return row
 }
 
@@ -573,431 +485,424 @@ func (p ProviderReport) staleFor(cfg Config, now time.Time) bool {
 		// A local snapshot only moves when the tool runs, so the refresh
 		// cadence says nothing about it. It is stale once the window it
 		// describes has reset; without a reset time, a day is the ceiling.
-		if h := Headline(p.Windows); h != nil && !h.ResetsAt.IsZero() {
-			return now.After(h.ResetsAt)
+		if h := p.headline(now); h != nil && !h.ResetsAt.IsZero() {
+			return h.rolledOver(now)
 		}
 		return now.Sub(p.UpdatedAt) > 24*time.Hour
 	}
 	return now.Sub(p.UpdatedAt) > 2*cfg.Refresh
 }
 
-// secondLine is the row's status line: plan, or why there is no number.
-func (p ProviderReport) secondLine(cfg Config, now time.Time) (string, v1.Tone) {
-	if p.DeferredUntil.After(now) {
-		return "Wait", v1.ToneSubtle
-	}
+// status is the row's caption: which quota the number is and when it resets,
+// or why there is no number to trust.
+func (p ProviderReport) status(cfg Config, now time.Time) (string, v1.Tone) {
 	switch p.State {
 	case StateNeedsSetup:
-		return "Setup", v1.ToneAccent
+		return "Needs setup", v1.ToneWarning
 	case StateFault:
-		return "Error", v1.ToneError
+		return "Couldn't read usage", v1.ToneError
 	case StateNoData:
-		return "No data", v1.ToneSubtle
-	default:
-		if p.staleFor(cfg, now) {
-			return "Stale", v1.ToneError
+		if p.Plan != "" {
+			return p.Plan, v1.ToneSubtle
 		}
-		return "Ready", v1.ToneSubtle
+		return "No data yet", v1.ToneSubtle
 	}
+	if p.staleFor(cfg, now) {
+		return "Last read " + ago(now.Sub(p.UpdatedAt)), v1.ToneWarning
+	}
+	h := p.headline(now)
+	if h == nil {
+		return p.creditsLabel(), v1.ToneSubtle
+	}
+	if cd := FormatCountdown(h.ResetsAt, now); cd != "" {
+		// Days alone past the first: the row is narrow and the detail is exact.
+		if days, _, ok := strings.Cut(cd, "d "); ok {
+			cd = days + "d"
+		}
+		return h.Label + " · " + cd + " left", v1.ToneSubtle
+	}
+	return h.Label, v1.ToneSubtle
 }
 
-func rowTooltip(p ProviderReport, cfg Config, now time.Time) string {
-	parts := []string{p.Name}
+// reading is the provider's state in one plain sentence, shared by the bar
+// tooltip, the row and its accessible name.
+func (p ProviderReport) reading(now time.Time) string {
+	h := p.headline(now)
 	switch {
-	case p.DeferredUntil.After(now):
-		parts = append(parts, "Refresh deferred · "+humanizeAge(p.DeferredUntil.Sub(now)))
-	case p.State == StateNeedsSetup:
-		parts = append(parts, "Needs setup")
-		if p.Err != "" {
-			parts = append(parts, p.Err)
-		}
-	case p.State == StateFault:
-		parts = append(parts, "Read failed")
-		if p.Err != "" {
-			parts = append(parts, p.Err)
-		}
-	case p.State == StateNoData:
-		parts = append(parts, "No data yet")
-		if p.Err != "" {
-			parts = append(parts, p.Err)
-		}
-	default:
-		if p.staleFor(cfg, now) {
-			age := "just now"
-			if !p.UpdatedAt.IsZero() {
-				age = humanizeAge(now.Sub(p.UpdatedAt)) + " ago"
-			}
-			parts = append(parts, "Stale · "+age)
-		} else if p.Plan != "" {
-			parts = append(parts, p.Plan)
-		} else {
-			parts = append(parts, "Ready")
-		}
+	case h == nil && p.Credits != nil:
+		return p.creditsLabel() + " " + formatMoney(*p.Credits, p.Currency)
+	case h == nil && p.State == StateNeedsSetup:
+		return "needs setup"
+	case h == nil && p.Err != "":
+		return p.Err
+	case h == nil:
+		return "no readings yet"
 	}
-	h := Headline(p.Windows)
-	if h == nil {
-		if p.State == StateFresh && p.Credits == nil {
-			parts = append(parts, "no readings yet")
-		}
-		return strings.Join(parts, " · ")
+	line := h.Label
+	if h.HasPercent {
+		line += " " + formatPercent(h.UsedPercent)
+	} else if h.DisplayValue != "" {
+		line += " " + h.DisplayValue
 	}
-	quota := fmt.Sprintf("%s %v%%", h.Label, h.UsedPercent)
+	if h.rolledOver(now) {
+		return line + " · has since reset"
+	}
 	if cd := FormatCountdown(h.ResetsAt, now); cd != "" {
-		quota += " · resets in " + cd
+		line += " · resets in " + cd
 	}
-	parts = append(parts, quota)
+	return line
+}
+
+func (p ProviderReport) creditsLabel() string {
+	if p.CreditsLabel != "" {
+		return p.CreditsLabel
+	}
+	return "Credits"
+}
+
+func (p ProviderReport) tooltip(cfg Config, now time.Time) string {
+	parts := []string{p.Name}
+	if p.Plan != "" {
+		parts = append(parts, p.Plan)
+	}
+	parts = append(parts, p.reading(now))
+	if p.State == StateFresh && p.staleFor(cfg, now) {
+		parts = append(parts, "last read "+ago(now.Sub(p.UpdatedAt)))
+		if p.Err != "" {
+			parts = append(parts, p.Err)
+		}
+	}
 	return strings.Join(parts, " · ")
 }
 
-// detailPane renders the selected provider. An unknown or absent selection
-// falls back to the first row so the pane is never empty while rows exist.
-func detailPane(r Report, providers []ProviderReport, selected string, hist []float64, cfg Config, hostMinor int, now time.Time) *v1.Node {
-	var p *ProviderReport
-	for i := range providers {
-		if providers[i].ID == selected {
-			p = &providers[i]
-			break
-		}
+// emptyPane stands in for the detail while there are no rows at all.
+func emptyPane(loading bool) []*v1.Node {
+	if loading {
+		return []*v1.Node{caption("Checking your providers…", v1.ToneSubtle)}
 	}
-	if p == nil && len(providers) > 0 {
-		p = &providers[0]
-	}
-	pane := &v1.Node{Kind: v1.KindColumn, Gap: 8}
-	if p == nil {
-		pane.Children = append(pane.Children,
-			&v1.Node{Kind: v1.KindText, Text: "No providers tracked — enable one in settings.", Tone: v1.ToneSubtle})
-		return pane
-	}
-
-	// Freshness line: age against the capture, stale in error tone.
-	freshness := "no readings yet"
-	tone := v1.ToneSubtle
-	if !p.UpdatedAt.IsZero() {
-		freshness = fmt.Sprintf("Updated %s · %s", humanizeAge(now.Sub(p.UpdatedAt)), p.UpdatedAt.Format("15:04"))
-		if p.staleFor(cfg, now) {
-			freshness = fmt.Sprintf("Stale (%s) — is the tool signed in?", humanizeAge(now.Sub(p.UpdatedAt)))
-			tone = v1.ToneError
-		}
-	}
-
-	// Keep provider identity, freshness, and its headline gauge in one quiet
-	// summary band. The host supplies all colors; the gauge remains the only
-	// prominent quota surface.
-	identity := &v1.Node{Kind: v1.KindColumn, Gap: 2, Width: 258, Children: []*v1.Node{
-		{Kind: v1.KindText, Text: p.Name, Bold: true, Size: "headline", MaxWidth: 258},
-	}}
-	if p.Plan != "" {
-		identity.Children = append(identity.Children,
-			&v1.Node{Kind: v1.KindText, Text: p.Plan, Tone: v1.ToneSubtle, Size: "caption", MaxWidth: 258})
-	}
-	identity.Children = append(identity.Children,
-		&v1.Node{Kind: v1.KindText, Text: freshness, Tone: tone, Size: "caption", MaxWidth: 258})
-	header := &v1.Node{Kind: v1.KindRow, Key: "provider-summary", Gap: 8, Children: []*v1.Node{
-		providerIcon(p.ID), identity,
-	}}
-	h := Headline(p.Windows)
-	if p.State == StateFresh {
-		heroPct := "--"
-		heroValue := 0.0
-		heroAbsent := h == nil || !h.HasPercent
-		heroTone := v1.ToneSubtle
-		if h != nil && h.HasPercent {
-			heroPct = fmt.Sprintf("%.0f%%", h.UsedPercent)
-			heroValue = h.UsedPercent / 100
-			heroAbsent = false
-			heroTone = severityTone(h.UsedPercent, true, cfg)
-		}
-		if hostMinor >= 3 {
-			gauge := &v1.Node{
-				Kind: v1.KindGauge, Width: 64, Height: 64,
-				Value: heroValue, ValueText: heroPct, Absent: heroAbsent,
-				Name: "headline usage", Role: "img", Tone: heroTone, PinEnd: true,
-			}
-			if hostMinor >= 6 {
-				gauge.Animate = true
-				gauge.Key = "hero"
-			}
-			header.Children = append(header.Children, gauge)
-		} else {
-			header.Children = append(header.Children, &v1.Node{Kind: v1.KindColumn, Gap: 2, Width: 64, PinEnd: true, Children: []*v1.Node{
-				{Kind: v1.KindProgress, Value: heroValue, Height: 8, Width: 64, Tone: heroTone},
-				{Kind: v1.KindText, Text: heroPct, Size: "caption", Bold: true, Tone: heroTone, Tabular: true, Width: 64},
-			}})
-		}
-	}
-	pane.Children = append(pane.Children, header)
-
-	switch p.State {
-	case StateNeedsSetup:
-		// ponytail: keep the visible next step short; rowTooltip preserves the full credential-source diagnostics.
-		pane.Children = append(pane.Children, &v1.Node{
-			Kind: v1.KindColumn, Gap: 4,
-			Children: []*v1.Node{
-				{Kind: v1.KindText, Text: "Needs setup", Bold: true, Tone: v1.ToneAccent},
-				{Kind: v1.KindText, Text: "No supported credential was found.", Tone: v1.ToneSubtle, Size: "caption"},
-				{Kind: v1.KindText, Text: "Settings are below.", Tone: v1.ToneSubtle, Size: "caption"},
-				{Kind: v1.KindText, Text: "Focus the provider row for credential options.", Tone: v1.ToneSubtle, Size: "caption"},
-			},
-		})
-		pane.Children = append(pane.Children, &v1.Node{
-			Kind: v1.KindButton, ID: "retry:" + p.ID, Text: "Retry",
-			Name: "Retry " + p.Name, Role: "button",
-			Events: []v1.EventKind{v1.EventActivate},
-		})
-		return pane
-	case StateFault:
-		// The error gets its own full-width line: the real face runs wider
-		// than the host's crude metric, and a diagnostic clipped mid-word is
-		// the one thing this branch exists to show.
-		pane.Children = append(pane.Children, &v1.Node{
-			Kind: v1.KindText, Text: p.Err, Tone: v1.ToneError, Size: "caption", MaxWidth: 412})
-		if p.Stale && len(p.Windows) > 0 {
-			// A record card shows the last numbers as dated text: a bar
-			// reads as a live reading, and nothing is reading. The numbers
-			// are the point; the date is the caveat.
-			card := &v1.Node{Kind: v1.KindColumn, Key: "stale-reading", Gap: 2}
-			card.Children = append(card.Children, &v1.Node{Kind: v1.KindText,
-				Text: "Last reading, " + humanizeAge(now.Sub(p.UpdatedAt)) + " ago",
-				Bold: true, Size: "caption"})
-			for _, w := range p.Windows {
-				line := w.Label
-				if w.HasPercent {
-					line += fmt.Sprintf(" %v%%", w.UsedPercent)
-				}
-				if w.DisplayValue != "" {
-					line += " · " + w.DisplayValue
-				}
-				card.Children = append(card.Children, &v1.Node{Kind: v1.KindText,
-					Text: line, Tone: v1.ToneSubtle, Size: "caption"})
-			}
-			pane.Children = append(pane.Children, card)
-		}
-		pane.Children = append(pane.Children, &v1.Node{
-			Kind: v1.KindButton, ID: "retry:" + p.ID, Text: "Retry",
-			Name: "Retry " + p.Name, Role: "button",
-			Events: []v1.EventKind{v1.EventActivate}})
-	case StateNoData:
-		msg := p.Err
-		if msg == "" {
-			msg = "No data yet — use the tool to record a snapshot."
-		}
-		pane.Children = append(pane.Children,
-			&v1.Node{Kind: v1.KindText, Text: msg, Tone: v1.ToneSubtle, Size: "caption", MaxWidth: 320})
-	}
-
-	if p.State == StateFresh {
-		// Exhausted-quota notice: a window at or past one hundred blocks
-		// use, and the panel says so with the renew instant.
-		for _, w := range p.Windows {
-			if !w.HasPercent || w.UsedPercent < 100 {
-				continue
-			}
-			// The window card below already shows the reset countdown. Keep
-			// this warning to the state and label so it fits the pane.
-			line := fmt.Sprintf("%s · Quota exhausted", w.Label)
-			pane.Children = append(pane.Children, &v1.Node{
-				Kind: v1.KindColumn, Fill: "error-container", Padding: 10,
-				Children: []*v1.Node{
-					{Kind: v1.KindText, Text: line, Tone: v1.ToneError, Bold: true},
-				},
-			})
-			break // the blocking window is the story; one notice covers it
-		}
-	}
-
-	// History card: the sparkline over recorded percents, with the trend.
-	if hostMinor >= 4 && p.State == StateFresh && len(hist) >= 2 {
-		card := &v1.Node{Kind: v1.KindColumn, Key: "usage-history", Gap: 4}
-		values := make([]float64, 0, len(hist))
-		for _, pct := range hist {
-			values = append(values, pct/100)
-		}
-		card.Children = append(card.Children, &v1.Node{Kind: v1.KindGraph, Values: values, Height: 40, Width: 340})
-		card.Children = append(card.Children,
-			&v1.Node{Kind: v1.KindText, Text: trendCaption(hist), Tone: v1.ToneSubtle, Size: "caption"})
-		pane.Children = append(pane.Children, card)
-	}
-
-	// Flat quota sections use separators instead of stacking more card
-	// surfaces. A stale fault rendered its numbers as dated text above.
-	if p.State == StateFresh {
-		for i, w := range p.Windows {
-			if i > 0 && hostMinor >= 4 {
-				pane.Children = append(pane.Children, &v1.Node{Kind: v1.KindSeparator})
-			}
-			pane.Children = append(pane.Children, windowCard(w, cfg, hostMinor, now))
-		}
-	}
-
-	// Credits row when the provider reports a balance worth showing.
-	if p.Credits != nil && *p.Credits > 0 {
-		pane.Children = append(pane.Children,
-			&v1.Node{Kind: v1.KindText, Text: fmt.Sprintf("Credits: $%s", formatAmount(*p.Credits)),
-				Tone: v1.ToneSubtle, Size: "caption"})
-	}
-
-	// The honesty footer, with the history export beside it.
-	// PinEnd reserves the export button's width so the caption clips rather
-	// than pushing the button past the pane's edge.
-	footer := &v1.Node{Kind: v1.KindRow, Gap: 8, Height: 28, PinEnd: true, Children: []*v1.Node{
-		{Kind: v1.KindText, Tone: v1.ToneSubtle, Size: "caption",
-			Text: "Local quota snapshots · not billing figures"},
-		{Kind: v1.KindButton, ID: "export", Text: "Export CSV", Width: 88,
-			Name: "Export usage history as CSV", Role: "button",
-			Tooltip: "Write the recorded percents to a CSV file in your downloads folder",
-			Events:  []v1.EventKind{v1.EventActivate}},
-	}}
-	pane.Children = append(pane.Children, footer)
-	return pane
+	return []*v1.Node{notice("No providers tracked", v1.ToneNormal,
+		[]string{"Turn on the tools you use to see their quotas here."},
+		actionButton("settings:detail", "Settings", "Open AI Usage settings", 88))}
 }
 
-func windowCard(w Window, cfg Config, hostMinor int, now time.Time) *v1.Node {
-	tone := severityTone(w.UsedPercent, w.HasPercent, cfg)
-	card := &v1.Node{Kind: v1.KindColumn, Key: "window-" + w.Key, Gap: 4}
+// detailPane renders the shown provider.
+func detailPane(p ProviderReport, hist []float64, cfg Config, now time.Time) []*v1.Node {
+	stale := p.State == StateFresh && p.staleFor(cfg, now)
+	pane := []*v1.Node{detailHeader(p, stale, cfg, now)}
+
+	retry := actionButton("retry:"+p.ID, "Try again", "Try reading "+p.Name+" again", 88)
+	settings := actionButton("settings:detail", "Settings", "Open AI Usage settings", 88)
+	switch {
+	case p.State == StateNeedsSetup:
+		lines := []string{"No credential was found. Add a key in settings, or sign in with the tool. Places checked:"}
+		for _, source := range setupSources(p.Err) {
+			lines = append(lines, "• "+source)
+		}
+		pane = append(pane, notice("Needs setup", v1.ToneWarning, lines, settings, retry))
+	case p.State == StateFault:
+		pane = append(pane, notice("Couldn't read usage", v1.ToneError, []string{sentence(p.Err)}, retry, settings))
+	case p.State == StateNoData:
+		msg := "Nothing recorded yet. Use the tool once and its quota will appear here."
+		if p.Err != "" {
+			msg = sentence(p.Err)
+		}
+		for _, line := range wrapText(msg, noticeColumns) {
+			pane = append(pane, caption(line, v1.ToneSubtle))
+		}
+	case stale && p.Err != "":
+		pane = append(pane, notice("Couldn't refresh", v1.ToneWarning,
+			[]string{sentence(p.Err), "The numbers below are from the last reading."}, retry, settings))
+	}
+
+	if p.State == StateFresh {
+		for _, w := range p.Windows {
+			if w.HasPercent && w.UsedPercent >= 100 && !w.rolledOver(now) {
+				pane = append(pane, &v1.Node{
+					Kind: v1.KindColumn, Fill: "error-container", Shape: "medium", Padding: 10,
+					Children: []*v1.Node{
+						{Kind: v1.KindText, Text: w.Label + " quota used up", Tone: v1.ToneError, Bold: true},
+					},
+				})
+				break // the blocking window is the story; one notice covers it
+			}
+		}
+		for i, w := range p.Windows {
+			if i > 0 {
+				pane = append(pane, &v1.Node{Kind: v1.KindSeparator})
+			}
+			pane = append(pane, windowSection(w, cfg, now))
+		}
+		if p.Credits != nil {
+			if len(p.Windows) > 0 {
+				pane = append(pane, &v1.Node{Kind: v1.KindSeparator})
+			}
+			pane = append(pane, labelledValue(p.creditsLabel(), formatMoney(*p.Credits, p.Currency), v1.ToneNormal))
+		}
+		if label, ok := p.historyLabel(); ok && len(hist) >= 2 {
+			values := make([]float64, 0, len(hist))
+			for _, pct := range hist {
+				values = append(values, pct/100)
+			}
+			pane = append(pane, &v1.Node{Kind: v1.KindSeparator}, &v1.Node{
+				Kind: v1.KindColumn, Key: "usage-history", Gap: 4, Children: []*v1.Node{
+					caption(label+" history · "+trendCaption(hist), v1.ToneSubtle),
+					{Kind: v1.KindGraph, Values: values, Height: 40},
+				}})
+		}
+	}
+
+	// The honesty footer, with the history export beside it. PinEnd reserves
+	// the button's width so the caption clips rather than pushing it out.
+	if p.State != StateFresh || len(p.Windows) == 0 {
+		return pane // nothing measured here to qualify or export
+	}
+	export := actionButton("export", "Export CSV", "Export usage history as CSV", 104)
+	export.Tooltip = "Save every recorded reading as a CSV file in your downloads folder"
+	return append(pane, &v1.Node{Kind: v1.KindRow, Gap: 8, Height: 28, PinEnd: true, Children: []*v1.Node{
+		caption("Quota readings, not billing figures", v1.ToneSubtle), export,
+	}})
+}
+
+// detailHeader pairs the provider's identity and freshness with the gauge of
+// its headline quota, when it has one.
+func detailHeader(p ProviderReport, stale bool, cfg Config, now time.Time) *v1.Node {
+	const identityWidth = 282
+	title := &v1.Node{Kind: v1.KindText, Text: p.Name, Bold: true, Size: "headline", MaxWidth: identityWidth}
+	lead := &v1.Node{Kind: v1.KindRow, Gap: 10, Children: []*v1.Node{providerIcon(p.ID)}}
+	if path := providerLogos()[p.ID+"-wordmark"]; path != "" {
+		// In a row: a column would stretch the picture to its own width.
+		title = &v1.Node{Kind: v1.KindRow, Children: []*v1.Node{{
+			Kind: v1.KindImage, Key: "provider-wordmark", Path: path,
+			ImageW: 160, ImageH: 34, Name: p.Name, Role: "img",
+		}}}
+		lead.Children = nil
+	}
+	identity := &v1.Node{Kind: v1.KindColumn, Gap: 2, Width: identityWidth, Children: []*v1.Node{title}}
+	if p.Plan != "" {
+		identity.Children = append(identity.Children, caption(p.Plan, v1.ToneSubtle))
+	}
+	if !p.UpdatedAt.IsZero() {
+		verb, tone := "Updated", v1.ToneSubtle
+		switch {
+		case stale:
+			verb, tone = "Last read", v1.ToneWarning
+		case p.State != StateFresh:
+			verb = "Checked"
+		}
+		line := fmt.Sprintf("%s %s · %s", verb, ago(now.Sub(p.UpdatedAt)), p.UpdatedAt.Local().Format("15:04"))
+		if p.DeferredUntil.After(now) {
+			line += " · can refresh in " + humanizeAge(p.DeferredUntil.Sub(now))
+		}
+		identity.Children = append(identity.Children, caption(line, tone))
+	}
+	lead.Children = append(lead.Children, identity)
+
+	header := &v1.Node{Kind: v1.KindRow, Key: "provider-summary", Gap: 8, Children: []*v1.Node{lead}}
+	if h := p.headline(now); p.State == StateFresh && h != nil && h.HasPercent {
+		header.PinEnd = true
+		header.Children = append(header.Children, &v1.Node{
+			Kind: v1.KindGauge, Key: "hero", Animate: true, Width: 64, Height: 64,
+			Value: h.UsedPercent / 100, ValueText: formatPercent(h.UsedPercent),
+			Name: h.Label + " usage", Role: "img", Tone: severityTone(*h, cfg, now),
+		})
+	}
+	return header
+}
+
+// windowSection is one quota: how much is used over how much of the window
+// has passed, then when it resets and whether use is outrunning the clock.
+func windowSection(w Window, cfg Config, now time.Time) *v1.Node {
+	tone := severityTone(w, cfg, now)
 	pct := "--"
 	if w.HasPercent {
-		pct = fmt.Sprintf("%.0f%%", w.UsedPercent)
+		pct = formatPercent(w.UsedPercent)
 	}
-	card.Children = append(card.Children, &v1.Node{Kind: v1.KindRow, Gap: 8, Children: []*v1.Node{
-		// ponytail: quota labels are plugin-owned ASCII strings; 10px/byte
-		// covers the shipped face. If labels become arbitrary API text, use
-		// renderer-measured widths capped to the remaining pane width.
-		{Kind: v1.KindColumn, Width: max(64, len(w.Label)*10), Children: []*v1.Node{
-			{Kind: v1.KindText, Text: w.Label, Bold: true},
-		}},
-		{Kind: v1.KindColumn, PinEnd: true, Children: []*v1.Node{
-			{Kind: v1.KindText, Text: pct, Tabular: true, Tone: tone, Bold: true, Width: 48},
-		}},
-	}})
+	section := &v1.Node{Kind: v1.KindColumn, Key: "window-" + w.Key, Gap: 4, Children: []*v1.Node{
+		labelledValue(w.Label, pct, tone),
+	}}
+	add := func(n *v1.Node) { section.Children = append(section.Children, n) }
 	if w.HasPercent {
-		quota := &v1.Node{Kind: v1.KindProgress, Value: w.UsedPercent / 100, Height: 5, Key: "meter:" + w.Key}
-		if hostMinor >= 6 {
-			quota.Animate = true
-		}
-		card.Children = append(card.Children, quota)
+		add(&v1.Node{Kind: v1.KindProgress, Key: "meter:" + w.Key, Animate: true,
+			Value: w.UsedPercent / 100, Height: 6, Tone: tone})
 	}
-	if e, ok := ElapsedPercent(w, now); ok {
-		elapsed := &v1.Node{Kind: v1.KindProgress, Value: e / 100, Height: 3, Key: "elapsed:" + w.Key}
-		if hostMinor >= 6 {
-			elapsed.Animate = true
-		}
-		card.Children = append(card.Children, elapsed)
-	} else if hostMinor >= 7 && w.WindowMinutes > 0 {
-		// Bounds exist upstream but the reset instant is unknown: reserve
-		// the strip honestly rather than claiming the window just began.
-		card.Children = append(card.Children, &v1.Node{Kind: v1.KindProgress, Absent: true, Height: 3, Key: "elapsed:" + w.Key})
+	if w.rolledOver(now) {
+		add(caption("Reset since this reading · waiting for new data", v1.ToneSubtle))
+		return section
 	}
-	clockRow := &v1.Node{Kind: v1.KindRow, Gap: 8}
-	cd := FormatCountdown(w.ResetsAt, now)
-	switch {
-	case w.HasPercent && !w.ResetsAt.IsZero() && w.ResetsAt.Before(now):
-		// The window rolled over but no fresh snapshot has landed: keep the
-		// last percents — never show 0% on a rolled-over window.
-		clockRow.Children = append(clockRow.Children,
-			&v1.Node{Kind: v1.KindText, Text: "Waiting for fresh data", Tone: v1.ToneSubtle, Size: "caption"})
-	case cd != "":
-		clockRow.Children = append(clockRow.Children,
-			&v1.Node{Kind: v1.KindText, Text: "resets in " + cd, Tabular: true})
-		if !w.ResetsAt.IsZero() {
-			clockRow.Children = append(clockRow.Children,
-				&v1.Node{Kind: v1.KindText, Text: w.ResetsAt.Local().Format("Mon 15:04"), Tone: v1.ToneSubtle, Size: "caption"})
-		}
-	default:
-		clockRow.Children = append(clockRow.Children,
-			&v1.Node{Kind: v1.KindText, Text: w.resetLine(), Tone: v1.ToneSubtle, Size: "caption"})
+	if points, ok := Pace(w, now); ok {
+		elapsed, _ := ElapsedPercent(w, now)
+		add(&v1.Node{Kind: v1.KindProgress, Key: "elapsed:" + w.Key, Animate: true,
+			Value: elapsed / 100, Height: 2})
+		add(caption(paceLine(elapsed, points), v1.ToneSubtle))
 	}
-	card.Children = append(card.Children, clockRow)
-	if pacePts, ok := Pace(w, now); ok {
-		sign, word := "↑", "ahead"
-		if pacePts < 0 {
-			sign, word = "↓", "behind"
-		}
-		card.Children = append(card.Children, &v1.Node{Kind: v1.KindText,
-			Text: fmt.Sprintf("%s%d pace — %d points %s of the clock", sign, abs(pacePts), abs(pacePts), word),
-			Tone: v1.ToneSubtle, Size: "caption"})
-	}
+	add(caption(w.resetLine(now), v1.ToneSubtle))
 	if w.DisplayValue != "" {
-		card.Children = append(card.Children,
-			&v1.Node{Kind: v1.KindText, Text: w.DisplayValue, Tone: v1.ToneSubtle, Size: "caption"})
+		add(caption(w.DisplayValue, v1.ToneSubtle))
 	}
-	return card
+	return section
 }
 
-func (w Window) resetLine() string {
-	if !w.ResetsAt.IsZero() {
-		return "resets " + w.ResetsAt.Local().Format("Mon 15:04")
+func (w Window) resetLine(now time.Time) string {
+	if cd := FormatCountdown(w.ResetsAt, now); cd != "" {
+		return "Resets in " + cd + " · " + w.ResetsAt.Local().Format("Mon 15:04")
 	}
 	if w.ResetDescription != "" {
 		return w.ResetDescription
 	}
-	return "reset time unknown"
+	return "Reset time unknown"
 }
 
-func abs(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-// trendCaption is the sparkline's one-line read: last-two-snapshot delta.
-func trendCaption(hist []float64) string {
-	if len(hist) < 2 {
-		return "collecting history…"
-	}
-	delta := hist[len(hist)-1] - hist[len(hist)-2]
+// paceLine names the thin bar and says what the gap between the two means.
+func paceLine(elapsed float64, points int) string {
+	line := formatPercent(elapsed) + " of the window has passed · "
 	switch {
-	case delta >= 1:
-		return fmt.Sprintf("↑ %.0fpts over the last reading", delta)
-	case delta <= -1:
-		return fmt.Sprintf("↓ %.0fpts over the last reading", -delta)
-	default:
-		return "flat over the last reading"
+	case points >= 1:
+		return line + fmt.Sprintf("%s over pace", plural(points, "point"))
+	case points <= -1:
+		return line + fmt.Sprintf("%s under pace", plural(-points, "point"))
+	}
+	return line + "on pace"
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+func caption(text string, tone v1.Tone) *v1.Node {
+	return &v1.Node{Kind: v1.KindText, Text: text, Tone: tone, Size: "caption"}
+}
+
+// labelledValue puts a value at the far end of its label's line. The host
+// right-aligns the last text of a row.
+func labelledValue(label, value string, tone v1.Tone) *v1.Node {
+	return &v1.Node{Kind: v1.KindRow, Gap: 8, Children: []*v1.Node{
+		{Kind: v1.KindText, Text: label, Bold: true},
+		{Kind: v1.KindText, Text: value, Bold: true, Tabular: true, Tone: tone},
+	}}
+}
+
+// atEnd right-aligns one value in its column.
+func atEnd(value string, tone v1.Tone) *v1.Node {
+	return &v1.Node{Kind: v1.KindRow, PinEnd: true, Children: []*v1.Node{
+		{Kind: v1.KindText, Text: " "},
+		{Kind: v1.KindText, Text: value, Bold: true, Tabular: true, Tone: tone},
+	}}
+}
+
+// actionButton is a quiet button: the accent stays with the readings.
+func actionButton(id, text, name string, width int) *v1.Node {
+	return &v1.Node{
+		Kind: v1.KindButton, ID: id, Text: text, Name: name, Role: "button",
+		Fill: "chip", Width: width, Height: 28,
+		Events: []v1.EventKind{v1.EventActivate},
 	}
 }
 
-// humanizeAge renders a duration the freshness line uses.
+// notice is a card that names a problem, explains it and offers the way out.
+func notice(title string, tone v1.Tone, lines []string, actions ...*v1.Node) *v1.Node {
+	card := &v1.Node{Kind: v1.KindColumn, Key: "notice", Fill: "card", Shape: "medium",
+		Padding: noticePadding, Gap: 4, Children: []*v1.Node{
+			{Kind: v1.KindText, Text: title, Bold: true, Tone: tone},
+		}}
+	for _, line := range lines {
+		for _, part := range wrapText(line, noticeColumns) {
+			card.Children = append(card.Children, caption(part, v1.ToneNormal))
+		}
+	}
+	card.Children = append(card.Children,
+		&v1.Node{Kind: v1.KindRow, Gap: 8, Height: 34, Children: actions})
+	return card
+}
+
+// wrapText breaks prose at spaces: a text node clips, and an explanation cut
+// mid-sentence is the one thing these lines exist to avoid.
+func wrapText(s string, width int) []string {
+	var lines []string
+	line := ""
+	for _, word := range strings.Fields(s) {
+		if line != "" && utf8.RuneCountInString(line)+1+utf8.RuneCountInString(word) > width {
+			lines = append(lines, line)
+			line = ""
+		}
+		if line != "" {
+			line += " "
+		}
+		line += word
+	}
+	if line != "" {
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// sentence capitalizes a fault message for display.
+func sentence(s string) string {
+	r, size := utf8.DecodeRuneInString(s)
+	if size == 0 {
+		return "The read failed without a reason."
+	}
+	return string(unicode.ToUpper(r)) + s[size:]
+}
+
+// trendCaption is the sparkline's one-line read: the change across it.
+func trendCaption(hist []float64) string {
+	span := fmt.Sprintf("over %d readings", len(hist))
+	delta := int(hist[len(hist)-1]+0.5) - int(hist[0]+0.5)
+	switch {
+	case delta > 0:
+		return fmt.Sprintf("up %s %s", plural(delta, "point"), span)
+	case delta < 0:
+		return fmt.Sprintf("down %s %s", plural(-delta, "point"), span)
+	}
+	return "level " + span
+}
+
+// historyLabel names the window the history follows, the primary one.
+func (p ProviderReport) historyLabel() (string, bool) {
+	for _, w := range p.Windows {
+		if w.Key == "primary" {
+			return w.Label, true
+		}
+	}
+	return "", false
+}
+
+// humanizeAge renders a duration for status lines.
 func humanizeAge(d time.Duration) string {
+	if d < time.Minute {
+		return "under a minute"
+	}
+	start := time.Unix(0, 0)
+	return strings.TrimSuffix(FormatCountdown(start.Add(d), start), " 0m")
+}
+
+func ago(d time.Duration) string {
 	if d < time.Minute {
 		return "just now"
 	}
-	if m := int(d.Minutes()); m < 60 {
-		return fmt.Sprintf("%dm", m)
-	}
-	if h := int(d.Hours()); h < 24 {
-		return fmt.Sprintf("%dh %dm", h, int(d.Minutes())%60)
-	}
-	return fmt.Sprintf("%dd %dh", int(d.Hours())/24, int(d.Hours())%24)
+	return humanizeAge(d) + " ago"
 }
 
 // TooltipTree is the hover content the shell opens for the bar widget: a
 // text-only view (tooltips reject interactive nodes) naming the displayed
 // provider, its headline window, and the reset.
-func TooltipTree(r Report, inst Instance, cfg Config, hostMinor int, now time.Time) *v1.Node {
+func TooltipTree(r Report, inst Instance, cfg Config, now time.Time) *v1.Node {
 	col := &v1.Node{Kind: v1.KindColumn, Gap: 2}
-	p := selectProvider(r, inst.Vendor, cfg.Warn, cfg.Crit)
+	p := selectProvider(r, inst.Vendor, cfg, now)
 	if p == nil {
-		col.Children = append(col.Children,
-			&v1.Node{Kind: v1.KindText, Text: "No readings yet", Tone: v1.ToneSubtle})
+		col.Children = []*v1.Node{{Kind: v1.KindText, Text: "No readings yet", Tone: v1.ToneSubtle}}
 		return col
 	}
-	h := Headline(p.Windows)
-	if h == nil {
-		line := p.Name + ": no readings yet"
-		if p.Err != "" {
-			line = p.Name + ": " + p.Err
-		}
-		col.Children = append(col.Children, &v1.Node{Kind: v1.KindText, Text: line, Tone: v1.ToneSubtle})
-		return col
+	tone := v1.ToneNormal
+	if p.headline(now) == nil && p.Credits == nil {
+		tone = v1.ToneSubtle
 	}
-	line := fmt.Sprintf("%s · %s %v%%", p.Name, h.Label, h.UsedPercent)
-	if cd := FormatCountdown(h.ResetsAt, now); cd != "" {
-		line += " · resets in " + cd
-	}
-	col.Children = append(col.Children, &v1.Node{Kind: v1.KindText, Text: line})
-	if p.staleFor(cfg, now) {
-		col.Children = append(col.Children,
-			&v1.Node{Kind: v1.KindText, Text: "stale — last read kept", Tone: v1.ToneError, Size: "caption"})
+	col.Children = []*v1.Node{{Kind: v1.KindText, Text: p.Name + " · " + p.reading(now), Tone: tone}}
+	if p.State == StateFresh && p.staleFor(cfg, now) {
+		col.Children = append(col.Children, caption("Last read "+ago(now.Sub(p.UpdatedAt)), v1.ToneWarning))
 	}
 	return col
 }

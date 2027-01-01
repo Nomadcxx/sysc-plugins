@@ -43,11 +43,11 @@ func TestCapturePanel(t *testing.T) {
 			window("primary", "Monthly", "Mo", 87, 43200, 9*24*time.Hour),
 		}},
 	}}
-	cfg := Config{Warn: 85, Crit: 95, Refresh: time.Minute, HostMinor: 4,
+	cfg := Config{Warn: 85, Crit: 95, Refresh: time.Minute,
 		Track: map[string]bool{"claude": true, "codex": true, "copilot": true}}
 	var hist []float64
 	for i := 0; i < 48; i++ {
 		hist = append(hist, 20+float64((i*7)%40)+float64(i)/2)
 	}
-	capture.Panel(t, "aiusage", PanelTree(report, "claude", hist, cfg, 4, now))
+	capture.Panel(t, "aiusage", PanelTree(report, "claude", hist, cfg, now))
 }

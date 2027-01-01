@@ -41,15 +41,10 @@ func TestAlertsFireOncePerLevelPerWindow(t *testing.T) {
 		t.Fatalf("re-fired: %+v", again)
 	}
 
-	// Escalation to 99 fires the two higher levels, one notice each.
+	// A jump across both higher levels is one notice, for the worse one.
 	notices = CheckAlerts(alertReport(99, alertReset), alertCfg(), led, alertNow)
-	if len(notices) != 2 {
-		t.Fatalf("escalation = %+v, want critical + depleted", notices)
-	}
-	for _, n := range notices {
-		if !n.Critical {
-			t.Fatalf("escalated notice not critical: %+v", n)
-		}
+	if len(notices) != 1 || !notices[0].Critical {
+		t.Fatalf("escalation = %+v, want one critical notice", notices)
 	}
 	// And again, nothing.
 	if again := CheckAlerts(alertReport(99, alertReset), alertCfg(), led, alertNow); len(again) != 0 {
@@ -81,9 +76,32 @@ func TestAlertsRolloverReFires(t *testing.T) {
 
 	led := Ledger{}
 	CheckAlerts(alertReport(90, alertReset), alertCfg(), led, alertNow)
-	// A new window (different reset) re-arms the level.
-	if again := CheckAlerts(alertReport(90, alertReset.Add(5*time.Hour)), alertCfg(), led, alertNow); len(again) != 1 {
+	// The next window re-arms the level once the recorded one is over.
+	later := alertReset.Add(10 * time.Minute)
+	if again := CheckAlerts(alertReport(90, alertReset.Add(5*time.Hour)), alertCfg(), led, later); len(again) != 1 {
 		t.Fatalf("rollover did not re-fire: %+v", again)
+	}
+}
+
+// Providers restate one reset a few seconds apart, and a rolling quota moves
+// it on every read. Neither is a new window.
+func TestAlertsIgnoreAMovingReset(t *testing.T) {
+	led := Ledger{}
+	CheckAlerts(alertReport(90, alertReset), alertCfg(), led, alertNow)
+	for _, shift := range []time.Duration{time.Second, -time.Second, 10 * time.Minute, time.Hour} {
+		if again := CheckAlerts(alertReport(90, alertReset.Add(shift)), alertCfg(), led, alertNow.Add(time.Minute)); len(again) != 0 {
+			t.Errorf("reset moved by %s re-fired: %+v", shift, again)
+		}
+	}
+	// The same reset restated a second later, just after it passed.
+	if again := CheckAlerts(alertReport(90, alertReset.Add(2*time.Second)), alertCfg(), led, alertReset.Add(time.Second)); len(again) != 0 {
+		t.Errorf("jitter at the boundary re-fired: %+v", again)
+	}
+}
+
+func TestAlertsSkipAFinishedWindow(t *testing.T) {
+	if n := CheckAlerts(alertReport(99, alertNow.Add(-10*time.Hour)), alertCfg(), Ledger{}, alertNow); len(n) != 0 {
+		t.Fatalf("a window that reset hours ago alerted: %+v", n)
 	}
 }
 
@@ -174,9 +192,9 @@ func TestAlertsWindowScope(t *testing.T) {
 				WindowMinutes: 10080, ResetsAt: alertReset},
 		}}}}
 
-	// Default scope: every window alerts — the weekly window crosses warn
-	// and critical, so the ladder fires both once.
-	if n := CheckAlerts(twoWindows, alertCfg(), led, alertNow); len(n) != 2 {
+	// Default scope: every window alerts — the weekly one is the
+	// only one over a level.
+	if n := CheckAlerts(twoWindows, alertCfg(), led, alertNow); len(n) != 1 {
 		t.Fatalf("all-scope = %+v, want the critical weekly window", n)
 	}
 
@@ -226,7 +244,7 @@ func TestPruneSilentRecords(t *testing.T) {
 		"alpha:primary:1": {ResetsAt: alertReset.Unix(), FiredAt: alertNow.Add(-61 * 24 * time.Hour).Unix()},
 		"beta:primary:1":  {ResetsAt: alertReset.Unix(), FiredAt: alertNow.Add(-59 * 24 * time.Hour).Unix()},
 	}
-	Prune(led, alertNow)
+	prune(led, alertNow)
 	if _, ok := led["alpha:primary:1"]; ok {
 		t.Fatal("silent record survived the prune")
 	}

@@ -7,6 +7,18 @@ import "strings"
 // tried is carried so the setup card can name them.
 type ErrSetup struct{ Tried []string }
 
+const setupPrefix = "setup required: "
+
 func (e *ErrSetup) Error() string {
-	return "setup required: " + strings.Join(e.Tried, "; ")
+	return setupPrefix + strings.Join(e.Tried, "; ")
+}
+
+// setupSources recovers the places a setup message names, for the card that
+// lists them: a report carries the message, not the error value.
+func setupSources(msg string) []string {
+	list, ok := strings.CutPrefix(msg, setupPrefix)
+	if !ok || list == "" {
+		return nil
+	}
+	return strings.Split(list, "; ")
 }

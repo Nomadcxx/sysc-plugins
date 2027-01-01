@@ -1,16 +1,19 @@
 package aiusage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -118,10 +121,13 @@ func (c *kimiCollector) key() (string, *ErrSetup) {
 	tried = append(tried, cred)
 	if raw, err := os.ReadFile(cred); err == nil {
 		var f struct {
-			AccessToken string `json:"accessToken"`
+			AccessToken string `json:"access_token"`
+			CamelToken  string `json:"accessToken"`
 		}
-		if json.Unmarshal(raw, &f) == nil && strings.TrimSpace(f.AccessToken) != "" {
-			return strings.TrimSpace(f.AccessToken), nil
+		if json.Unmarshal(raw, &f) == nil {
+			if k := strings.TrimSpace(cmp.Or(f.AccessToken, f.CamelToken)); k != "" {
+				return k, nil
+			}
 		}
 	}
 	return "", &ErrSetup{Tried: tried}
@@ -197,18 +203,8 @@ func (c *kimiCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 		rep.State, rep.Err = StateFault, msg
 		return rep, errors.New(msg)
 	}
-	var keys []int
-	for m := range wins {
-		keys = append(keys, m)
-	}
 	// Ascending window length; the shortest is the session and leads.
-	for i := 0; i < len(keys); i++ {
-		for j := i + 1; j < len(keys); j++ {
-			if keys[j] < keys[i] {
-				keys[i], keys[j] = keys[j], keys[i]
-			}
-		}
-	}
+	keys := slices.Sorted(maps.Keys(wins))
 	slot := []string{"primary", "secondary", "tertiary"}
 	for i, m := range keys {
 		if i >= len(slot) {
@@ -386,13 +382,7 @@ func (c *zaiCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 		rep.State, rep.Err = StateFault, msg
 		return rep, errors.New(msg)
 	}
-	for i := 0; i < len(lanes); i++ {
-		for j := i + 1; j < len(lanes); j++ {
-			if lanes[j].minutes < lanes[i].minutes {
-				lanes[i], lanes[j] = lanes[j], lanes[i]
-			}
-		}
-	}
+	slices.SortStableFunc(lanes, func(a, b lane) int { return cmp.Compare(a.minutes, b.minutes) })
 	set := func(i int, key string) Window {
 		w := windowFromPercent(key, lanes[i].minutes, lanes[i].percent, lanes[i].resets)
 		w.Identity = lanes[i].identity
@@ -467,20 +457,22 @@ func (c *deepseekCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 		rep.State, rep.Err = StateFault, msg
 		return rep, errors.New(msg)
 	}
-	pick := out.BalanceInfos[0]
+	pick, funded := out.BalanceInfos[0], false
 	for _, b := range out.BalanceInfos {
-		if v, ok := flexNum(b.TotalBalance); ok && v > 0 {
-			pick = b
-			if b.Currency == "USD" {
-				break
-			}
+		if v, ok := flexNum(b.TotalBalance); ok && v > 0 && (!funded || b.Currency == "USD") {
+			pick, funded = b, true
 		}
 	}
-	total, _ := flexNum(pick.TotalBalance)
-	rep.Credits = &total
+	total, ok := flexNum(pick.TotalBalance)
+	if !ok {
+		msg := "the balance endpoint returned an unreadable balance"
+		rep.State, rep.Err = StateFault, msg
+		return rep, errors.New(msg)
+	}
+	rep.Credits, rep.Currency, rep.CreditsLabel = &total, pick.Currency, "Balance"
 	rep.Account = pick.Currency
 	if !out.IsAvailable {
-		rep.Account += " · balance unavailable for API calls"
+		rep.Plan = "Balance too low for API calls"
 	}
 	rep.State = StateFresh
 	return rep, nil
@@ -511,6 +503,10 @@ const alibabaUsageAPI = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
 func (c *alibabaCollector) key() (string, *ErrSetup) {
 	tried := []string{"plugin settings"}
 	if k := c.env.key("alibaba"); k != "" {
+		// Browsers copy the header with its name.
+		if len(k) > 7 && strings.EqualFold(k[:7], "cookie:") {
+			k = strings.TrimSpace(k[7:])
+		}
 		return k, nil
 	}
 	tried = append(tried, "env ALIBABA_TOKEN_PLAN_COOKIE")
@@ -591,6 +587,7 @@ func (c *alibabaCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 		SuccessResponse *bool `json:"successResponse"`
 		Data            struct {
 			Success         *bool           `json:"success"`
+			ErrorCode       string          `json:"errorCode"`
 			SuccessResponse json.RawMessage `json:"successResponse"`
 			DataV2          struct {
 				Data struct {
@@ -607,8 +604,9 @@ func (c *alibabaCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 	var login struct {
 		Code string `json:"code"`
 	}
-	if json.Unmarshal(body.Data.SuccessResponse, &login) == nil && login.Code == "ConsoleNeedLogin" {
-		msg := "the console returned no token-plan quota (is the cookie still valid?)"
+	if body.Data.ErrorCode == "BailianGateway.Login.NotLogined" ||
+		(json.Unmarshal(body.Data.SuccessResponse, &login) == nil && login.Code == "ConsoleNeedLogin") {
+		msg := "Alibaba console session expired. Sign in again and update the cookie."
 		rep.State, rep.Err = StateFault, msg
 		return rep, errors.New(msg)
 	}

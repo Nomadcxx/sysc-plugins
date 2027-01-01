@@ -63,11 +63,10 @@ func testRegistry(reps ...*fakeCollector) Registry {
 
 func testConfig() Config {
 	return Config{
-		Track:     map[string]bool{"alpha": true, "beta": true},
-		Refresh:   time.Minute,
-		Warn:      85,
-		Crit:      95,
-		HostMinor: 4,
+		Track:   map[string]bool{"alpha": true, "beta": true},
+		Refresh: time.Minute,
+		Warn:    85,
+		Crit:    95,
 	}
 }
 

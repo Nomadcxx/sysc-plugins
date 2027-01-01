@@ -242,6 +242,8 @@ func (c *copilotCollector) Fetch(ctx context.Context) (ProviderReport, error) {
 		reset = t.UTC()
 	} else if t, err := time.Parse(time.RFC3339Nano, user.QuotaResetDate); err == nil {
 		reset = t.UTC()
+	} else if t, err := time.Parse(time.DateOnly, user.QuotaResetDate); err == nil {
+		reset = t
 	}
 
 	premiumLabel := "Premium requests"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -38,7 +39,9 @@ func (e Env) key(id string) string {
 	if e.Keys == nil {
 		return ""
 	}
-	return e.Keys[id]
+	// A pasted key often carries the newline it was copied with, which the
+	// HTTP client would refuse as an invalid header.
+	return strings.TrimSpace(e.Keys[id])
 }
 
 func (e Env) httpClient() *http.Client {
@@ -63,14 +66,16 @@ func (e Env) now() time.Time {
 	if e.Now != nil {
 		return e.Now()
 	}
-	return time.Now()
+	// Wall time only: the monotonic clock stops during suspend, so ages and
+	// due times measured with it would miss the hours a laptop slept.
+	return time.Now().Round(0)
 }
 
 func (e Env) getenv(key string) string {
 	if e.Env != nil {
-		return e.Env(key)
+		return strings.TrimSpace(e.Env(key))
 	}
-	return os.Getenv(key)
+	return strings.TrimSpace(os.Getenv(key))
 }
 
 // Registry builds collectors by id. A new provider is one constructor entry,
