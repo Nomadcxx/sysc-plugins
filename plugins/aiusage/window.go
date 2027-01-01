@@ -10,7 +10,9 @@ package aiusage
 
 import (
 	"fmt"
+	"math"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -77,9 +79,13 @@ type ProviderReport struct {
 	Plan          string
 	Account       string
 	Windows       []Window
-	Credits       *float64
-	State         State
-	Stale         bool
+	// Credits is a money balance in major units of Currency (ISO 4217, empty
+	// meaning USD); CreditsLabel says what the balance is.
+	Credits      *float64
+	Currency     string `json:",omitempty"`
+	CreditsLabel string `json:",omitempty"`
+	State        State
+	Stale        bool
 	// Snapshot marks a reading that only moves when the tool itself runs
 	// (a local session file), not one the loop refreshes on its cadence.
 	// Staleness for these is judged against the window they describe.
@@ -164,10 +170,36 @@ func Pace(w Window, now time.Time) (int, bool) {
 		return 0, false
 	}
 	elapsed, ok := ElapsedPercent(w, now)
-	if !ok {
-		return 0, false
+	if !ok || w.rolledOver(now) {
+		return 0, false // a finished window has no pace
 	}
-	return int(w.UsedPercent - elapsed), true
+	return int(math.Round(w.UsedPercent - elapsed)), true
+}
+
+// rolledOver reports a window whose reset has passed since it was read: its
+// percent describes a period that is over.
+func (w Window) rolledOver(now time.Time) bool {
+	return !w.ResetsAt.IsZero() && !w.ResetsAt.After(now)
+}
+
+// formatPercent renders a percent whole. Only a spent quota reads 100%.
+func formatPercent(v float64) string {
+	r := math.Round(v)
+	if r >= 100 && v < 100 {
+		r = 99
+	}
+	return fmt.Sprintf("%.0f%%", r)
+}
+
+// formatMoney renders a balance in its own currency.
+func formatMoney(v float64, currency string) string {
+	switch currency {
+	case "", "USD":
+		return fmt.Sprintf("$%.2f", v)
+	case "CNY":
+		return fmt.Sprintf("¥%.2f", v)
+	}
+	return fmt.Sprintf("%.2f %s", v, currency)
 }
 
 // Severity ranks a percent against the alert thresholds: zero is calm, three
@@ -217,6 +249,31 @@ func Headline(ws []Window) *Window {
 		return nil
 	}
 	return &ws[0]
+}
+
+// shortMoney is formatMoney for a narrow slot: a balance cut short by its box
+// would read as a different amount, so a large one drops its cents instead.
+func shortMoney(v float64, currency string) string {
+	if v < 1000 {
+		return formatMoney(v, currency)
+	}
+	return strings.Replace(formatMoney(math.Trunc(v), currency), ".00", "", 1)
+}
+
+// headline is the window the provider leads with now: one still running when
+// there is one, so a session that ended hours ago cannot outrank a live
+// weekly quota. With every window over, the last reading still shows.
+func (p ProviderReport) headline(now time.Time) *Window {
+	var live []Window
+	for _, w := range p.Windows {
+		if !w.rolledOver(now) {
+			live = append(live, w)
+		}
+	}
+	if len(live) > 0 {
+		return Headline(live)
+	}
+	return Headline(p.Windows)
 }
 
 // Scrub removes credential-shaped substrings from provider-derived text

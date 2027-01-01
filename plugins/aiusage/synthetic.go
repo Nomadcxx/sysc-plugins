@@ -42,6 +42,11 @@ func (c *syntheticCollector) key() (string, *ErrSetup) {
 	if k := keyFromFile(keyFile); k != "" {
 		return k, nil
 	}
+	authPath := openCodeAuthPath(c.env)
+	tried = append(tried, authPath+" (synthetic)")
+	if k := openCodeAPIKey(authPath, "synthetic"); k != "" {
+		return k, nil
+	}
 	return "", &ErrSetup{Tried: tried}
 }
 

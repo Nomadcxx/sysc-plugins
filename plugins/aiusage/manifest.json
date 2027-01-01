@@ -4,7 +4,7 @@
   "name": "AI Usage",
   "description": "Shows AI coding-assistant usage quotas in the bar with a detail panel and threshold alerts.",
   "version": "0.2.0",
-  "protocol": {"major": 1, "minor": 4},
+  "protocol": {"major": 1, "minor": 18},
   "exec": "bin/sysc-plugin-aiusage",
   "capabilities": ["notifications", "panels", "settings", "state"],
   "requires": {"commands": []},
@@ -31,7 +31,8 @@
             {"value": "zai", "label": "Z.AI"},
             {"value": "deepseek", "label": "DeepSeek"},
             {"value": "alibaba", "label": "Alibaba"},
-            {"value": "synthetic", "label": "Synthetic"}
+            {"value": "synthetic", "label": "Synthetic"},
+            {"value": "speechify", "label": "Speechify TTS"}
           ]
         },
         {
@@ -90,9 +91,11 @@
     {"key": "track_deepseek", "type": "bool", "label": "Track DeepSeek", "default": false},
     {"key": "track_alibaba", "type": "bool", "label": "Track Alibaba", "default": false},
     {"key": "track_synthetic", "type": "bool", "label": "Track Synthetic", "default": false},
+    {"key": "track_speechify", "type": "bool", "label": "Check Speechify TTS", "default": false},
     {
       "key": "commandcode_api_key",
       "type": "string",
+      "secret": true,
       "label": "Command Code API key",
       "default": "",
       "visible_when": {"key": "track_commandcode", "equals": true}
@@ -100,6 +103,7 @@
     {
       "key": "ollama_api_key",
       "type": "string",
+      "secret": true,
       "label": "Ollama API key",
       "default": "",
       "visible_when": {"key": "track_ollama", "equals": true}
@@ -107,6 +111,7 @@
     {
       "key": "minimax_api_key",
       "type": "string",
+      "secret": true,
       "label": "MiniMax API key",
       "default": "",
       "visible_when": {"key": "track_minimax", "equals": true}
@@ -114,6 +119,7 @@
     {
       "key": "opencode_go_api_key",
       "type": "string",
+      "secret": true,
       "label": "OpenCode Go API key",
       "default": "",
       "visible_when": {"key": "track_opencode_go", "equals": true}
@@ -121,6 +127,7 @@
     {
       "key": "kimi_api_key",
       "type": "string",
+      "secret": true,
       "label": "Kimi Code API key",
       "default": "",
       "visible_when": {"key": "track_kimi", "equals": true}
@@ -128,6 +135,7 @@
     {
       "key": "zai_api_key",
       "type": "string",
+      "secret": true,
       "label": "Z.AI API key",
       "default": "",
       "visible_when": {"key": "track_zai", "equals": true}
@@ -135,6 +143,7 @@
     {
       "key": "deepseek_api_key",
       "type": "string",
+      "secret": true,
       "label": "DeepSeek API key",
       "default": "",
       "visible_when": {"key": "track_deepseek", "equals": true}
@@ -142,6 +151,7 @@
     {
       "key": "alibaba_api_key",
       "type": "string",
+      "secret": true,
       "label": "Alibaba console cookie",
       "description": "Token plan has no API-key usage endpoint. Paste the full Cookie header from a Model Studio console request (bailian-singapore-cs.alibabacloud.com).",
       "default": "",
@@ -150,9 +160,19 @@
     {
       "key": "synthetic_api_key",
       "type": "string",
+      "secret": true,
       "label": "Synthetic API key",
       "default": "",
       "visible_when": {"key": "track_synthetic", "equals": true}
+    },
+    {
+      "key": "speechify_api_key",
+      "type": "string",
+      "secret": true,
+      "label": "Speechify API key",
+      "description": "Checks access to TTS models. Usage is available in the Speechify billing dashboard.",
+      "default": "",
+      "visible_when": {"key": "track_speechify", "equals": true}
     },
     {
       "key": "refresh_interval",

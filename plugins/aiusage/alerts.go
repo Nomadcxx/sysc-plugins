@@ -87,8 +87,8 @@ func CheckAlerts(r Report, ac AlertConfig, led Ledger, now time.Time) []Notice {
 		}
 		warn, crit := FixThresholds(warn, ac.Crit)
 		for _, w := range p.Windows {
-			if !w.HasPercent {
-				continue
+			if !w.HasPercent || w.rolledOver(now) {
+				continue // a finished window is not a full one
 			}
 			if ac.Scope == "primary" && w.Key != "primary" {
 				continue
@@ -97,25 +97,19 @@ func CheckAlerts(r Report, ac AlertConfig, led Ledger, now time.Time) []Notice {
 			if !w.ResetsAt.IsZero() {
 				reset = w.ResetsAt.Unix()
 			}
-			for _, lvl := range []struct {
-				level     int
-				threshold int
-				name      string
-			}{
-				{levelWarn, warn, "warn"},
-				{levelCritical, crit, "critical"},
-				{levelDepleted, depletedThreshold, "depleted"},
+			// One jump can cross several levels. Each is recorded, but only the
+			// most severe is worth a notification.
+			fired := 0
+			for _, lvl := range []struct{ level, threshold int }{
+				{levelWarn, warn}, {levelCritical, crit}, {levelDepleted, depletedThreshold},
 			} {
 				key := alertKey(p.ID, w.stableKey(), lvl.level)
 				switch {
 				case w.UsedPercent < float64(lvl.threshold-hysteresis):
 					delete(led, key) // re-arm on a meaningful fall
 				case w.UsedPercent >= float64(lvl.threshold):
-					// An absent record never blocks; a stored one blocks only
-					// when it covers this window (same or unknown reset) —
-					// and never inside the cooldown window.
 					if rec, ok := led[key]; ok {
-						if rec.matches(reset) {
+						if rec.covers(reset, now) {
 							continue // already reported for this window
 						}
 						if ac.Cooldown > 0 && now.Unix()-rec.FiredAt < int64(ac.Cooldown.Seconds()) {
@@ -123,33 +117,41 @@ func CheckAlerts(r Report, ac AlertConfig, led Ledger, now time.Time) []Notice {
 						}
 					}
 					led[key] = AlertRec{ResetsAt: reset, FiredAt: now.Unix()}
-					out = append(out, p.notice(w, lvl.name, lvl.level, now))
+					fired = lvl.level
 				}
+			}
+			if fired > 0 {
+				out = append(out, p.notice(w, fired, warn, crit, now))
 			}
 		}
 	}
+	prune(led, now)
 	return out
 }
 
-// matches reports whether a record already covers this window. Resets are
-// compared only when both are known; an unknown record covers unknown-reset
-// windows and is replaced the moment a real reset appears.
-func (r AlertRec) matches(reset int64) bool {
+// resetJitter absorbs the seconds by which providers restate one reset.
+const resetJitter = 5 * 60
+
+// covers reports whether a record already speaks for the window now ending at
+// reset. The recorded window lasts until its own reset passes, so a provider
+// that restates or slides the instant cannot re-fire it; an early rollover
+// shows up as a fall in usage, which clears the record instead.
+func (r AlertRec) covers(reset int64, now time.Time) bool {
 	if r.ResetsAt == 0 {
 		return reset == 0
 	}
 	if reset == 0 {
 		return true // same logical window, its reset instant vanished
 	}
-	return r.ResetsAt == reset
+	return now.Unix() < r.ResetsAt || reset-r.ResetsAt <= resetJitter
 }
 
 func alertKey(provider, window string, level int) string {
 	return fmt.Sprintf("%s:%s:%d", provider, window, level)
 }
 
-// Prune drops ledger entries that have been silent past the TTL.
-func Prune(led Ledger, now time.Time) {
+// prune drops ledger entries that have been silent past the TTL.
+func prune(led Ledger, now time.Time) {
 	cutoff := now.Add(-ledgerTTL).Unix()
 	for key, rec := range led {
 		if rec.FiredAt < cutoff {
@@ -158,19 +160,26 @@ func Prune(led Ledger, now time.Time) {
 	}
 }
 
-func (p ProviderReport) notice(w Window, name string, level int, now time.Time) Notice {
-	verb := "Above"
-	if level == levelDepleted {
-		verb = "At" // 99%+ reads as reached, not approaching
+func (p ProviderReport) notice(w Window, level, warn, crit int, now time.Time) Notice {
+	var body string
+	switch level {
+	case levelDepleted:
+		body = "Nearly used up"
+		if w.UsedPercent >= 100 {
+			body = "Used up"
+		}
+	case levelCritical:
+		body = fmt.Sprintf("Past your %d%% critical level", crit)
+	default:
+		body = fmt.Sprintf("Past your %d%% warning level", warn)
 	}
-	body := fmt.Sprintf("%s %s threshold · %v%% used", verb, name, w.UsedPercent)
 	if cd := FormatCountdown(w.ResetsAt, now); cd != "" {
 		body += " · resets in " + cd
 	} else {
 		body += " · reset time unknown"
 	}
 	return Notice{
-		Summary:  fmt.Sprintf("%s · %s %v%%", p.Name, w.Label, w.UsedPercent),
+		Summary:  fmt.Sprintf("%s · %s %s", p.Name, w.Label, formatPercent(w.UsedPercent)),
 		Body:     body,
 		Critical: level >= levelCritical,
 	}

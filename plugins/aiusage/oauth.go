@@ -64,6 +64,22 @@ func openCodeAuthPath(env Env) string {
 	return filepath.Join(dataDir, "opencode", "auth.json")
 }
 
+// openCodeAPIKey reads one provider entry from OpenCode's API-key store.
+func openCodeAPIKey(path, provider string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var entries map[string]struct {
+		Type string `json:"type"`
+		Key  string `json:"key"`
+	}
+	if json.Unmarshal(raw, &entries) != nil || entries[provider].Type != "api" {
+		return ""
+	}
+	return strings.TrimSpace(entries[provider].Key)
+}
+
 // credentials reads the on-disk OAuth token. The path is recorded so the
 // setup card can name exactly what was looked for and where.
 func (c *oauthUsageCollector) credentials() ([]tokenCand, *ErrSetup) {
@@ -99,12 +115,16 @@ func (c *oauthUsageCollector) credentials() ([]tokenCand, *ErrSetup) {
 			Anthropic struct {
 				Type    string `json:"type"`
 				Access  string `json:"access"`
-				Expires int64  `json:"expires"` // epoch s, unlike the CLI's ms
+				Expires int64  `json:"expires"` // epoch ms; older files used seconds
 			} `json:"anthropic"`
 		}
 		if json.Unmarshal(raw, &file) == nil && file.Anthropic.Type == "oauth" && file.Anthropic.Access != "" {
+			expires := file.Anthropic.Expires
+			if expires < 1e11 {
+				expires *= 1000 // too small for a recent time in ms
+			}
 			tokens = append(tokens, tokenCand{
-				expiresAtMS: file.Anthropic.Expires * 1000,
+				expiresAtMS: expires,
 				token:       file.Anthropic.Access,
 				source:      "opencode",
 			})
@@ -143,11 +163,13 @@ func (c *oauthUsageCollector) Fetch(ctx context.Context) (ProviderReport, error)
 		}
 	}
 	cand := tokens[index]
-	windows, credits, msg := c.tryToken(ctx, cand.token)
+	windows, credit, msg := c.tryToken(ctx, cand.token)
 	if msg == "" {
 		c.preferredSource = cand.source
 		rep.Windows = windows
-		rep.Credits = credits
+		if credit != nil {
+			rep.Credits, rep.CreditsLabel = credit, "Extra usage left"
+		}
 		rep.State = StateFresh
 		return rep, nil
 	}
@@ -200,8 +222,9 @@ func (c *oauthUsageCollector) tryToken(ctx context.Context, token string) ([]Win
 	return windows, credits(body), ""
 }
 
-// credits reads the extra-usage block: remaining prepaid credits when the
-// feature is enabled and the limit is positive, nil otherwise.
+// credits reads the extra-usage block: what is left of the monthly spending
+// limit, in dollars, when the feature is enabled and the limit is positive,
+// nil otherwise. The endpoint states both amounts in cents.
 func credits(body []byte) *float64 {
 	var wire oauthWire
 	if json.Unmarshal(body, &wire) != nil || wire.ExtraUsage == nil || !wire.ExtraUsage.IsEnabled {
@@ -214,7 +237,7 @@ func credits(body []byte) *float64 {
 	if wire.ExtraUsage.UsedCredits != nil {
 		used = *wire.ExtraUsage.UsedCredits
 	}
-	remaining := wire.ExtraUsage.MonthlyLimit - used
+	remaining := (wire.ExtraUsage.MonthlyLimit - used) / 100
 	if remaining < 0 {
 		remaining = 0
 	}
@@ -232,7 +255,8 @@ type oauthWire struct {
 		Utilization *float64 `json:"utilization"`
 		Percent     *float64 `json:"percent"`
 		ResetsAt    string   `json:"resets_at"`
-		IsActive    *bool    `json:"is_active"`
+		// Scope names the model a weekly_scoped limit applies to.
+		Scope json.RawMessage `json:"scope"`
 	} `json:"limits"`
 	FiveHour *struct {
 		Utilization *float64 `json:"utilization"`
@@ -261,6 +285,7 @@ func parseOAuthWindows(body []byte) ([]Window, bool) {
 	}
 	if len(wire.Limits) > 0 {
 		var out []Window
+		scoped := 0
 		for _, l := range wire.Limits {
 			var key string
 			var minutes int
@@ -281,7 +306,21 @@ func parseOAuthWindows(body []byte) ([]Window, bool) {
 			if utilization == nil {
 				continue
 			}
-			out = append(out, windowFromUtilization(key, minutes, *utilization, l.ResetsAt))
+			w := windowFromUtilization(key, minutes, *utilization, l.ResetsAt)
+			if l.Kind == "weekly_scoped" {
+				// Several models can be capped beside the overall week, and a
+				// second plain "Weekly" would not say which one is running out.
+				scoped++
+				if scoped > 1 {
+					w.Key = fmt.Sprintf("tertiary-%d", scoped)
+				}
+				w.Label = "Weekly, model limit"
+				if name := scopeName(l.Scope); name != "" {
+					w.Label = "Weekly, " + name
+					w.Identity = "weekly:" + strings.ToLower(name)
+				}
+			}
+			out = append(out, w)
 		}
 		if len(out) > 0 {
 			return out, true
@@ -303,6 +342,19 @@ func parseOAuthWindows(body []byte) ([]Window, bool) {
 		return nil, false
 	}
 	return out, true
+}
+
+// scopeName reads a scoped limit's model name, empty when none is given.
+func scopeName(raw json.RawMessage) string {
+	var scope struct {
+		Model struct {
+			DisplayName string `json:"display_name"`
+		} `json:"model"`
+	}
+	if json.Unmarshal(raw, &scope) != nil {
+		return ""
+	}
+	return strings.TrimSpace(scope.Model.DisplayName)
 }
 
 func windowFromUtilization(key string, minutes int, utilization float64, resetsAt string) Window {

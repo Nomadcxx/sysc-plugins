@@ -57,6 +57,8 @@ logs only — never authentication files, never the network — and pasted API
 keys live in the host's own settings store and are sent only to their
 provider's API.
 
+The Speechify TTS row and detail pane use SpeechifyAI's [app mark](https://speechify.ai/favicon.svg) and [wordmark](https://speechify.ai/speechify-ai-logo.svg).
+
 Faith is a new plugin whose behavior follows MezoAhmedII's Quran Widget
 (noctalia community plugins, MIT); no code is shared. Its bundled data is
 listed with commits and checksums in `plugins/faith/data/SOURCES.md`:

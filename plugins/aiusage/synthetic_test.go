@@ -61,7 +61,7 @@ func TestSyntheticMissingKeyAndZeroLimit(t *testing.T) {
 	t.Parallel()
 
 	c := &syntheticCollector{
-		env:  directEnv("", func(string) string { return "" }, nil),
+		env:  directEnv(t.TempDir(), func(string) string { return "" }, nil),
 		base: "https://unused.invalid",
 	}
 	rep, err := c.Fetch(t.Context())
@@ -72,7 +72,7 @@ func TestSyntheticMissingKeyAndZeroLimit(t *testing.T) {
 	if rep.State != StateNeedsSetup {
 		t.Fatalf("state = %v", rep.State)
 	}
-	if len(setup.Tried) != 3 {
+	if len(setup.Tried) != 4 {
 		t.Fatalf("tried = %v", setup.Tried)
 	}
 

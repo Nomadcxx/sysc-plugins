@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -145,11 +146,10 @@ func runRefreshWorker(
 
 func run(in, out *os.File) error {
 	c := v1.NewClient(in, out)
-	hello, err := c.Handshake(identity.FromManifest(v1.Identity{ID: "org.sysc.aiusage", Name: "AI Usage", Version: "0.2.0"}))
+	_, err := c.Handshake(identity.FromManifest(v1.Identity{ID: "org.sysc.aiusage", Name: "AI Usage", Version: "0.2.0"}))
 	if err != nil {
 		return err
 	}
-	minor := negotiate(hello.Supported)
 
 	cacheDir := os.Getenv("XDG_CACHE_HOME")
 	if cacheDir == "" {
@@ -163,7 +163,7 @@ func run(in, out *os.File) error {
 
 	var (
 		loop               *aiusage.Loop
-		settings           = newSettingsState(minor)
+		settings           = newSettingsState()
 		selected           string
 		ledger             = aiusage.Ledger{}
 		report             aiusage.Report
@@ -228,23 +228,23 @@ func run(in, out *os.File) error {
 		}
 		rep := report
 		rep.Loading = loading
-		hist := loop.History(selected, 30)
 		now := time.Now()
+		hist := loop.History(aiusage.ShownProvider(rep, selected, settings.config, now), 30)
 		for id, v := range views {
 			var root *v1.Node
 			switch v.kind {
 			case v1.ViewBar:
-				root = aiusage.BarTreeAtWidth(rep, settings.instance(v.instance), settings.config, minor, now, v.width)
+				root = aiusage.BarTreeAtWidth(rep, settings.instance(v.instance), settings.config, now, v.width)
 			case v1.ViewTooltip:
 				// The shell auto-opens this view under the bar widget; a
 				// text-only tree is what it can paint.
-				root = aiusage.TooltipTree(rep, settings.instance(v.instance), settings.config, minor, now)
+				root = aiusage.TooltipTree(rep, settings.instance(v.instance), settings.config, now)
 			default:
 				if v.entry == "settings" {
 					root = aiusage.SettingsPanelTree()
 					break
 				}
-				wantHeight := aiusage.PanelPreferredSurfaceHeight(rep, settings.config, minor, now)
+				wantHeight := aiusage.PanelPreferredSurfaceHeight(rep, settings.config, now)
 				if v.height > 0 && v.width >= 64 && wantHeight != v.resizeTarget && v.resizePending == 0 {
 					v.resizePending = wantHeight
 					go func(viewID string, width, target int) {
@@ -261,7 +261,7 @@ func run(in, out *os.File) error {
 				if v.height <= 0 {
 					v.height = wantHeight
 				}
-				root = aiusage.PanelTreeAtSurfaceHeight(rep, selected, hist, settings.config, minor, now, v.height)
+				root = aiusage.PanelTreeAtSurfaceHeight(rep, selected, hist, settings.config, now, v.height)
 			}
 			v.rev++
 			views[id] = v
@@ -314,7 +314,9 @@ func run(in, out *os.File) error {
 	// The clock drives wake-from-suspend detection and countdown re-renders.
 	clock := time.NewTicker(time.Minute)
 	defer clock.Stop()
-	lastTick := time.Now()
+	// Wall time: the monotonic reading stops during suspend, which is exactly
+	// the gap this measures.
+	lastTick := time.Now().Round(0)
 	schedule := time.NewTimer(time.Minute)
 	defer schedule.Stop()
 
@@ -374,8 +376,13 @@ func run(in, out *os.File) error {
 				}
 				switch {
 				case m.Node == "open":
+					// A pill pinned to one provider opens the panel on it.
+					if vendor := settings.instance(views[m.ViewID].instance).Vendor; vendor != "auto" {
+						selected = vendor
+						publish()
+					}
 					hostcall.Async(ctx, c, v1.CallPanelOpen, v1.PanelParams{Entry: "panel", Output: m.Output, Instance: m.ViewID})
-				case m.Node == "settings" || m.Node == "back":
+				case m.Node == "settings" || m.Node == "settings:detail" || m.Node == "back":
 					source := views[m.ViewID]
 					params := v1.PanelParams{
 						Entry: source.entry, Output: m.Output,
@@ -415,10 +422,6 @@ func run(in, out *os.File) error {
 						hostcall.Async(ctx, c, v1.CallNotify, v1.NotifyParams{
 							Summary: "Export failed", Body: err.Error(), Urgency: v1.UrgencyCritical})
 					}
-				case strings.HasPrefix(m.Node, "peak:"):
-					// The fleet rollup's jump link selects the peak provider.
-					selected = strings.TrimPrefix(m.Node, "peak:")
-					publish()
 				case strings.HasPrefix(m.Node, "retry:"):
 					// Retry re-arms exactly the failed collector — the
 					// zeroed next-due makes it due, the others keep theirs.
@@ -428,11 +431,13 @@ func run(in, out *os.File) error {
 					publish()
 				}
 			case *v1.SettingsChanged:
-				if settings.apply(m, minor) {
+				if settings.apply(m) {
 					settingsGeneration++
 					schedule.Reset(settings.config.Refresh)
 					if started {
-						requestRound(true)
+						// Reconfigure makes whatever the change affects due, so
+						// editing one setting does not re-query every provider.
+						requestRound(false)
 					}
 				} else if m.Scope == v1.ScopeInstance {
 					publish()
@@ -519,8 +524,9 @@ func run(in, out *os.File) error {
 				fmt.Fprintf(os.Stderr, "aiusage: panel action %q failed: %v\n", result.action, result.err)
 			}
 		case <-clock.C:
-			gap := time.Since(lastTick)
-			lastTick = time.Now()
+			now := time.Now().Round(0)
+			gap := now.Sub(lastTick)
+			lastTick = now
 			if gap > 2*time.Minute {
 				// The shell was asleep: the data is old, refresh now.
 				requestRound(false)
@@ -528,7 +534,7 @@ func run(in, out *os.File) error {
 				publish() // countdowns re-render locally, never re-fetching
 			}
 		case <-schedule.C:
-			lastTick = time.Now()
+			lastTick = time.Now().Round(0)
 			requestRound(false)
 			schedule.Reset(settings.config.Refresh)
 		}
@@ -537,7 +543,7 @@ func run(in, out *os.File) error {
 
 func panelEntryForAction(action string) string {
 	switch action {
-	case "settings":
+	case "settings", "settings:detail":
 		return "settings"
 	case "back":
 		return "panel"
@@ -600,22 +606,22 @@ type settingsState struct {
 	instances map[string]aiusage.Instance
 }
 
-func newSettingsState(minor int) *settingsState {
+func newSettingsState() *settingsState {
 	return &settingsState{
-		config:    resolveConfig(nil, minor),
+		config:    resolveConfig(nil),
 		instances: map[string]aiusage.Instance{},
 	}
 }
 
 // apply returns true only when plugin-wide settings changed and collectors
 // must be reconfigured.
-func (s *settingsState) apply(m *v1.SettingsChanged, minor int) bool {
+func (s *settingsState) apply(m *v1.SettingsChanged) bool {
 	if m == nil {
 		return false
 	}
 	switch m.Scope {
 	case v1.ScopePlugin:
-		s.config = resolveConfig(m.Values, minor)
+		s.config = resolveConfig(m.Values)
 		return true
 	case v1.ScopeInstance:
 		if m.Instance != "" {
@@ -636,18 +642,6 @@ func (s *settingsState) forgetInstance(id string) {
 	delete(s.instances, id)
 }
 
-// negotiate picks the highest minor the host offers, capped at the newest
-// wire this plugin speaks. A minor-2 host gets the meter tree.
-func negotiate(supported []v1.Version) int {
-	minor := 0
-	for _, v := range supported {
-		if v.Major == 1 && v.Minor > minor && v.Minor <= 7 {
-			minor = v.Minor
-		}
-	}
-	return minor
-}
-
 // registry maps the provider ids the settings name onto constructors.
 func registry() aiusage.Registry {
 	return aiusage.Registry{
@@ -659,6 +653,7 @@ func registry() aiusage.Registry {
 		"ollama":      aiusage.NewOllama,
 		"opencode-go": aiusage.NewOpenCodeGo,
 		"synthetic":   aiusage.NewSynthetic,
+		"speechify":   aiusage.NewSpeechify,
 		"kimi":        aiusage.NewKimi,
 		"zai":         aiusage.NewZAI,
 		"deepseek":    aiusage.NewDeepSeek,
@@ -667,7 +662,7 @@ func registry() aiusage.Registry {
 }
 
 // resolveConfig reads the committed settings into the loop's config.
-func resolveConfig(values map[string]any, minor int) aiusage.Config {
+func resolveConfig(values map[string]any) aiusage.Config {
 	b := func(key string, d bool) bool {
 		if v, ok := values[key].(bool); ok {
 			return v
@@ -692,13 +687,11 @@ func resolveConfig(values map[string]any, minor int) aiusage.Config {
 	// Per-provider warn overrides arrive as a "provider:percent" CSV.
 	perProvider := map[string]int{}
 	for _, entry := range strings.Split(s("alert_thresholds"), ",") {
-		parts := strings.SplitN(strings.TrimSpace(entry), ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		var pct int
-		if _, err := fmt.Sscanf(parts[1], "%d", &pct); err == nil && parts[0] != "" {
-			perProvider[parts[0]] = pct
+		id, value, ok := strings.Cut(entry, ":")
+		id = strings.ToLower(strings.TrimSpace(id))
+		pct, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(value), "%"))
+		if ok && err == nil && id != "" && pct > 0 && pct < 100 {
+			perProvider[id] = pct
 		}
 	}
 	cooldown := 0
@@ -731,6 +724,7 @@ func resolveConfig(values map[string]any, minor int) aiusage.Config {
 			"ollama":      b("track_ollama", false),
 			"opencode-go": b("track_opencode_go", false),
 			"synthetic":   b("track_synthetic", false),
+			"speechify":   b("track_speechify", false),
 			"kimi":        b("track_kimi", false),
 			"zai":         b("track_zai", false),
 			"deepseek":    b("track_deepseek", false),
@@ -742,15 +736,15 @@ func resolveConfig(values map[string]any, minor int) aiusage.Config {
 			"opencode-go": s("opencode_go_api_key"),
 			"minimax":     s("minimax_api_key"),
 			"synthetic":   s("synthetic_api_key"),
+			"speechify":   s("speechify_api_key"),
 			"kimi":        s("kimi_api_key"),
 			"zai":         s("zai_api_key"),
 			"deepseek":    s("deepseek_api_key"),
 			"alibaba":     s("alibaba_api_key"),
 		},
-		Refresh:          time.Duration(i("refresh_interval", 300)) * time.Second,
+		Refresh:          time.Duration(max(i("refresh_interval", 300), 60)) * time.Second,
 		Warn:             warn,
 		Crit:             crit,
-		HostMinor:        minor,
 		AlertsEnabled:    b("alerts_enabled", true),
 		AlertPerProvider: perProvider,
 		AlertScope:       s("alert_window_scope"),
